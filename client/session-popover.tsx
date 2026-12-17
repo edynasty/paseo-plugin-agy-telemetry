@@ -1,0 +1,827 @@
+import type { PluginButtonContentProps, PluginClientContext } from "@getpaseo/plugin/client";
+import { ScrollView } from "@getpaseo/plugin/client/ui";
+import { useState, useSyncExternalStore } from "react";
+import { Pressable, Text, View } from "react-native";
+import type { ContextBreakdown } from "../shared/contracts";
+import {
+  formatCount,
+  formatCurrency,
+  formatDurationZh,
+  formatEffortLabel,
+  formatPercent,
+  formatSpeed,
+  formatTokens,
+  type CurrencyCode,
+  type TokenUnit,
+} from "../shared/format";
+import { ThroughputCacheChart } from "./charts";
+import { telemetryStore } from "./store";
+import { effortToneColor, MONO_FONT, TABULAR_NUMS, withAlpha } from "./theme";
+
+function StatRow({
+  label,
+  value,
+  muted,
+  foreground,
+  valueColor,
+}: {
+  label: string;
+  value: string;
+  muted: string;
+  foreground: string;
+  valueColor?: string;
+}) {
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12, paddingVertical: 3 }}>
+      <Text style={{ fontSize: 13, color: muted }}>{label}</Text>
+      <Text style={{ fontSize: 13, fontWeight: "600", color: valueColor ?? foreground, ...TABULAR_NUMS }}>
+        {value}
+      </Text>
+    </View>
+  );
+}
+
+function ContextBreakdownSection({
+  context,
+  tokenUnit,
+  colors,
+}: {
+  context: ContextBreakdown;
+  tokenUnit: TokenUnit;
+  colors: PluginButtonContentProps["theme"]["colors"];
+}) {
+  const pct = context.usedPercent ?? 0;
+  const barColor =
+    pct >= 80 ? colors.statusDanger : pct >= 60 ? colors.statusWarning : colors.accent;
+
+  return (
+    <View style={{ gap: 6, paddingTop: 4 }}>
+      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+        <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foregroundMuted }}>
+          上下文窗口{context.compactionCount > 0 ? ` · 已压缩 ${context.compactionCount} 次` : ""}
+        </Text>
+        <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foreground, ...TABULAR_NUMS }}>
+          {formatTokens(context.usedTokens, tokenUnit)}
+          {context.maxTokens ? ` / ${formatTokens(context.maxTokens, tokenUnit)}` : ""}
+          {context.usedPercent != null ? ` (${context.usedPercent.toFixed(1)}%)` : ""}
+        </Text>
+      </View>
+
+      {context.maxTokens ? (
+        <View
+          style={{
+            height: 6,
+            borderRadius: 3,
+            backgroundColor: withAlpha(colors.foregroundMuted, 0.16),
+            overflow: "hidden",
+          }}
+        >
+          <View
+            style={{
+              width: `${Math.min(100, Math.max(2, pct))}%`,
+              height: "100%",
+              backgroundColor: barColor,
+              borderRadius: 3,
+            }}
+          />
+        </View>
+      ) : null}
+
+      <View style={{ gap: 3 }}>
+        {context.categories.map((cat) => (
+          <View
+            key={cat.key}
+            style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}
+          >
+            <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>{cat.label}</Text>
+            <Text
+              style={{
+                fontSize: 11,
+                color: cat.tone === "free" ? colors.foregroundMuted : colors.foreground,
+                ...TABULAR_NUMS,
+              }}
+            >
+              {formatTokens(cat.tokens, tokenUnit)}
+              {cat.percent != null ? ` (${cat.percent.toFixed(1)}%)` : ""}
+            </Text>
+          </View>
+        ))}
+      </View>
+    </View>
+  );
+}
+
+export function createSessionStatsPopover(client: PluginClientContext) {
+  return function SessionStatsPopover(props: PluginButtonContentProps) {
+    const { theme, layout, close } = props;
+    const { colors } = theme;
+    useSyncExternalStore(telemetryStore.subscribe, telemetryStore.snapshot);
+    const agentId =
+      props.context === "agent"
+        ? props.agentId
+        : telemetryStore.getWorkspaceActiveAgent(props.workspaceId);
+    const snap = agentId ? telemetryStore.getSession(agentId) : null;
+    const settings = telemetryStore.getSettings();
+    const currency: CurrencyCode = settings.currency;
+    const tokenUnit: TokenUnit = settings.tokenUnit;
+
+    const [selectedPointIdx, setSelectedPointIdx] = useState<number | null>(null);
+    const [showMore, setShowMore] = useState(false);
+
+    const cardWidth = layout.compact ? undefined : 324;
+
+    if (!snap) {
+      return (
+        <View style={{ width: cardWidth, padding: 14, gap: 8 }}>
+          <Text style={{ fontSize: 14, fontWeight: "700", color: colors.foreground }}>会话统计</Text>
+          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+            正在等待该会话产生模型请求或数据库记录…
+          </Text>
+          <Pressable
+            onPress={() => {
+              close();
+              client.openScreen({ screenId: "dashboard" });
+            }}
+            style={{
+              alignSelf: "flex-start",
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+              borderRadius: 6,
+              backgroundColor: withAlpha(colors.accent, 0.14),
+            }}
+          >
+            <Text style={{ fontSize: 12, fontWeight: "600", color: colors.accent }}>打开完整统计看板 ↗</Text>
+          </Pressable>
+        </View>
+      );
+    }
+
+    const series = snap.recentSeries;
+    const activePoint =
+      selectedPointIdx != null && selectedPointIdx >= 0 && selectedPointIdx < series.length
+        ? series[selectedPointIdx]
+        : series[series.length - 1] ?? null;
+
+    const chartAvgSpeed = (() => {
+      const valid = series.map((p) => p.tps).filter((v): v is number => v != null && v > 0);
+      if (!valid.length) return snap.avgTps;
+      return Number((valid.reduce((s, v) => s + v, 0) / valid.length).toFixed(1));
+    })();
+
+    const pctPart = (val: number) =>
+      snap.totalTokens > 0 ? ` (${((val / snap.totalTokens) * 100).toFixed(1)}%)` : "";
+
+    const isMismatch = snap.routingKind === "mismatch";
+    const isFull = snap.telemetryTier === "full";
+    const displayModel = snap.latestResponseModel || snap.requestedModel;
+    const hasModel = Boolean(displayModel && displayModel !== "Unknown");
+    const isOrchestrator =
+      /orchestrator|worker-agy/i.test(snap.requestedModel) ||
+      /orchestrator|worker-agy/i.test(snap.latestResponseModel);
+    const thinkingSharePct =
+      snap.outputTokens > 0 && snap.thinkingTokens > 0
+        ? Number(((snap.thinkingTokens / snap.outputTokens) * 100).toFixed(1))
+        : null;
+    const recordedEffortCount = snap.byEffort.filter((e) => !e.unrecorded).length;
+    const hasChart =
+      series.length > 0 &&
+      series.some((p) => (p.tps != null && p.tps > 0) || p.cacheHitPct != null);
+    const hasRecordedEffort = snap.byEffort.some((e) => !e.unrecorded);
+    const showEffortRow = Boolean(snap.latestEffort || snap.requests > 0 || snap.thinkingTokens > 0 || isFull);
+    const showEffortBreakdown = snap.byEffort.length > 0 && (hasRecordedEffort || snap.thinkingTokens > 0);
+    const hasSpeed = snap.avgTps != null || snap.peakTps != null || snap.latestTps != null;
+    const hasMoreSection =
+      snap.totalTokens > 0 ||
+      snap.requests > 0 ||
+      snap.toolCount > 0 ||
+      showEffortBreakdown ||
+      snap.context != null ||
+      snap.subagents != null;
+    const hasTiming =
+      snap.modelTimeMs != null ||
+      snap.toolTimeMs != null ||
+      snap.avgTtftMs != null ||
+      isFull;
+
+    return (
+      <ScrollView
+        style={{ width: cardWidth, maxHeight: layout.compact ? 480 : 560 }}
+        contentContainerStyle={{ padding: 14, gap: 6 }}
+      >
+        {/* Header */}
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Text style={{ fontSize: 14, fontWeight: "600", color: colors.foregroundMuted }}>会话统计</Text>
+            {snap.providerLabel && snap.providerLabel !== "AGY" ? (
+              <View
+                style={{
+                  paddingHorizontal: 6,
+                  paddingVertical: 1.5,
+                  borderRadius: 5,
+                  backgroundColor: withAlpha(colors.foregroundMuted, 0.14),
+                }}
+              >
+                <Text style={{ fontSize: 10, fontWeight: "600", color: colors.foregroundMuted }}>
+                  {snap.providerLabel}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+          {snap.supportsDashboard ? (
+            <Pressable
+              onPress={() => {
+                close();
+                client.openScreen({
+                  screenId: "dashboard",
+                  params: { conversationId: snap.conversationId },
+                });
+              }}
+              style={{
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: 6,
+                backgroundColor: withAlpha(colors.accent, 0.14),
+              }}
+            >
+              <Text style={{ fontSize: 11, fontWeight: "600", color: colors.accent }}>看板 ↗</Text>
+            </Pressable>
+          ) : null}
+        </View>
+
+        <StatRow
+          label="轮次 / 步数"
+          value={`${formatCount(snap.turnCount)} / ${formatCount(snap.stepCount)}`}
+          muted={colors.foregroundMuted}
+          foreground={colors.foreground}
+        />
+
+        {/* Actual backend response model */}
+        {hasModel ? (
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingVertical: 3 }}>
+            <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>实际模型</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1 }}>
+              {snap.variantSwitched ? (
+                <View
+                  style={{
+                    paddingHorizontal: 5,
+                    paddingVertical: 1,
+                    borderRadius: 4,
+                    backgroundColor: withAlpha(colors.statusWarning, 0.18),
+                  }}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "700", color: colors.statusWarning }}>⇄</Text>
+                </View>
+              ) : null}
+              <View
+                style={{
+                  paddingHorizontal: 7,
+                  paddingVertical: 2,
+                  borderRadius: 5,
+                  flexShrink: 1,
+                  backgroundColor: isMismatch
+                    ? withAlpha(colors.statusDanger, 0.2)
+                    : withAlpha("#3b82f6", 0.2),
+                }}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: 12,
+                    fontWeight: "600",
+                    fontFamily: MONO_FONT,
+                    color: isMismatch ? colors.statusDanger : "#93c5fd",
+                  }}
+                >
+                  {displayModel}
+                </Text>
+              </View>
+            </View>
+          </View>
+        ) : null}
+
+        {/* Thinking Effort Tier row */}
+        {showEffortRow ? (
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingVertical: 3 }}>
+            <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>思考档位</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+              {snap.latestEffort ? (
+                <>
+                  {recordedEffortCount > 1 ? (
+                    <Text style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
+                      ×{recordedEffortCount}档
+                    </Text>
+                  ) : null}
+                  <View
+                    style={{
+                      paddingHorizontal: 6,
+                      paddingVertical: 2,
+                      borderRadius: 5,
+                      backgroundColor: withAlpha(
+                        effortToneColor(snap.latestEffort, colors.foregroundMuted, colors.accent),
+                        0.18,
+                      ),
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        fontWeight: "700",
+                        color: effortToneColor(snap.latestEffort, colors.foregroundMuted, colors.accent),
+                      }}
+                    >
+                      {formatEffortLabel(snap.latestEffort)}
+                    </Text>
+                  </View>
+                </>
+              ) : (
+                <View
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 2,
+                    borderRadius: 5,
+                    backgroundColor: withAlpha(colors.foregroundMuted, 0.14),
+                  }}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>
+                    {isOrchestrator ? "Orchestrator 托管" : "未上报"}
+                  </Text>
+                </View>
+              )}
+              {thinkingSharePct != null ? (
+                <Text style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
+                  思考 {thinkingSharePct.toFixed(0)}%
+                </Text>
+              ) : null}
+            </View>
+          </View>
+        ) : null}
+
+        {snap.totalTokens > 0 || isFull ? (
+          <StatRow
+            label="累计 Token"
+            value={formatTokens(snap.totalTokens, tokenUnit)}
+            muted={colors.foregroundMuted}
+            foreground={colors.foreground}
+          />
+        ) : null}
+        {snap.costUsd != null || isFull ? (
+          <StatRow
+            label="API 参考费用"
+            value={formatCurrency(snap.costUsd, currency)}
+            muted={colors.foregroundMuted}
+            foreground={colors.foreground}
+          />
+        ) : null}
+        {hasSpeed || isFull ? (
+          <>
+            {snap.avgTps != null || isFull ? (
+              <StatRow
+                label="平均速度"
+                value={formatSpeed(snap.avgTps)}
+                muted={colors.foregroundMuted}
+                foreground={colors.foreground}
+              />
+            ) : null}
+            {snap.peakTps != null || isFull ? (
+              <StatRow
+                label="峰值速度"
+                value={formatSpeed(snap.peakTps)}
+                muted={colors.foregroundMuted}
+                foreground={colors.foreground}
+              />
+            ) : null}
+            {snap.latestTps != null || isFull ? (
+              <StatRow
+                label="最近速度"
+                value={formatSpeed(snap.latestTps)}
+                muted={colors.foregroundMuted}
+                foreground={colors.foreground}
+              />
+            ) : null}
+          </>
+        ) : null}
+
+        {/* Embedded Throughput & Cache Chart Card */}
+        {hasChart ? (
+          <View
+            style={{
+              marginTop: 6,
+              marginBottom: 4,
+              padding: 10,
+              borderRadius: 10,
+              backgroundColor: colors.surface2,
+              borderWidth: 1,
+              borderColor: withAlpha(colors.border, 0.8),
+              gap: 6,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+              <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>
+                近期吞吐与缓存
+              </Text>
+              <Text style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
+                {chartAvgSpeed != null
+                  ? `近 ${series.length} 次 均值 ${chartAvgSpeed.toFixed(1)} tok/s`
+                  : snap.cacheHitPct != null
+                    ? `近 ${series.length} 次 缓存 ${snap.cacheHitPct.toFixed(1)}%`
+                    : `近 ${series.length} 次`}
+              </Text>
+            </View>
+
+            <ThroughputCacheChart
+              theme={theme}
+              points={series}
+              avgTps={chartAvgSpeed}
+              selectedIndex={selectedPointIdx}
+              onSelectIndex={setSelectedPointIdx}
+              height={78}
+            />
+
+            {/* Legend */}
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingTop: 2 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                <View style={{ width: 9, height: 2.5, borderRadius: 1.5, backgroundColor: "#3b82f6" }} />
+                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>速度 (tok/s)</Text>
+              </View>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                <View style={{ width: 9, height: 2.5, borderRadius: 1.5, backgroundColor: "#84cc16" }} />
+                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>缓存命中率 (%)</Text>
+              </View>
+            </View>
+
+            {/* Footer readout for hovered / latest sample */}
+            {activePoint ? (
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6, paddingTop: 2 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
+                  <Text style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
+                    输出 {formatTokens(activePoint.outputTokens, tokenUnit)}
+                  </Text>
+                  {activePoint.ttftMs != null ? (
+                    <Text style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
+                      TTFT {formatDurationZh(activePoint.ttftMs)}
+                    </Text>
+                  ) : null}
+                  {selectedPointIdx != null && activePoint.tps != null ? (
+                    <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foreground, ...TABULAR_NUMS }}>
+                      {activePoint.tps.toFixed(1)} tok/s
+                    </Text>
+                  ) : null}
+                </View>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                  {activePoint.retries > 0 ? (
+                    <View
+                      style={{
+                        paddingHorizontal: 5,
+                        paddingVertical: 1,
+                        borderRadius: 4,
+                        backgroundColor: withAlpha(colors.statusWarning, 0.16),
+                      }}
+                    >
+                      <Text style={{ fontSize: 10, color: colors.statusWarning, ...TABULAR_NUMS }}>
+                        重试×{activePoint.retries}
+                      </Text>
+                    </View>
+                  ) : null}
+                  {activePoint.effort ? (
+                    <View
+                      style={{
+                        paddingHorizontal: 5,
+                        paddingVertical: 1.5,
+                        borderRadius: 4,
+                        backgroundColor: withAlpha(
+                          effortToneColor(activePoint.effort, colors.foregroundMuted, colors.accent),
+                          0.16,
+                        ),
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 10,
+                          fontWeight: "700",
+                          color: effortToneColor(activePoint.effort, colors.foregroundMuted, colors.accent),
+                        }}
+                      >
+                        {formatEffortLabel(activePoint.effort)}
+                      </Text>
+                    </View>
+                  ) : null}
+                  {activePoint.tpsMode != null ? (
+                    <View
+                      style={{
+                        paddingHorizontal: 6,
+                        paddingVertical: 1.5,
+                        borderRadius: 4,
+                        backgroundColor: withAlpha(colors.foregroundMuted, 0.16),
+                      }}
+                    >
+                      <Text style={{ fontSize: 10, fontWeight: "600", color: colors.foreground }}>
+                        {activePoint.tpsMode === "whole" ? "整包" : "流式"}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
+        {snap.cacheHitPct != null || isFull ? (
+          <StatRow
+            label="缓存命中"
+            value={formatPercent(snap.cacheHitPct)}
+            muted={colors.foregroundMuted}
+            foreground={colors.foreground}
+          />
+        ) : null}
+
+        {/* Expandable More Stats section */}
+        {hasMoreSection ? (
+          <Pressable
+            onPress={() => setShowMore((prev) => !prev)}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingVertical: 4,
+            }}
+          >
+            <Text style={{ fontSize: 13, fontWeight: "600", color: colors.foreground }}>
+              更多统计 {showMore ? "⌄" : "›"}
+            </Text>
+            {!showMore && snap.errorCount > 0 ? (
+              <Text style={{ fontSize: 11, fontWeight: "600", color: colors.statusDanger, ...TABULAR_NUMS }}>
+                错误 {snap.errorCount}
+              </Text>
+            ) : null}
+          </Pressable>
+        ) : null}
+
+        {showMore && hasMoreSection ? (
+          <View
+            style={{
+              padding: 10,
+              borderRadius: 8,
+              backgroundColor: colors.surface1,
+              borderWidth: 1,
+              borderColor: colors.border,
+              gap: 6,
+            }}
+          >
+            {snap.totalTokens > 0 ? (
+              <>
+                <Text style={{ fontSize: 11, fontWeight: "700", color: colors.foregroundMuted }}>Token 明细</Text>
+                <StatRow
+                  label="新输入"
+                  value={`${formatTokens(snap.inputTokens, tokenUnit)}${pctPart(snap.inputTokens)}`}
+                  muted={colors.foregroundMuted}
+                  foreground={colors.foreground}
+                />
+                <StatRow
+                  label="缓存读取"
+                  value={`${formatTokens(snap.cacheReadTokens, tokenUnit)}${pctPart(snap.cacheReadTokens)}`}
+                  muted={colors.foregroundMuted}
+                  foreground={colors.foreground}
+                />
+                <StatRow
+                  label="输出 (含思考)"
+                  value={`${formatTokens(snap.outputTokens, tokenUnit)}${pctPart(snap.outputTokens)}`}
+                  muted={colors.foregroundMuted}
+                  foreground={colors.foreground}
+                />
+                {snap.thinkingTokens > 0 ? (
+                  <StatRow
+                    label="思考 Token"
+                    value={formatTokens(snap.thinkingTokens, tokenUnit)}
+                    muted={colors.foregroundMuted}
+                    foreground={colors.foreground}
+                  />
+                ) : null}
+                {snap.cacheSavingsUsd > 0 ? (
+                  <StatRow
+                    label="缓存节省费用"
+                    value={formatCurrency(snap.cacheSavingsUsd, currency)}
+                    muted={colors.foregroundMuted}
+                    foreground={colors.foreground}
+                    valueColor={colors.statusSuccess}
+                  />
+                ) : null}
+              </>
+            ) : null}
+
+            {snap.requests > 0 || snap.toolCount > 0 ? (
+              <>
+                {snap.totalTokens > 0 ? (
+                  <View style={{ height: 1, backgroundColor: colors.border, marginVertical: 2 }} />
+                ) : null}
+                <Text style={{ fontSize: 11, fontWeight: "700", color: colors.foregroundMuted }}>请求与执行</Text>
+                {snap.requests > 0 ? (
+                  <>
+                    <StatRow
+                      label="请求数 (成功 / 错误)"
+                      value={`${snap.requests} (${snap.successCount} / ${snap.errorCount})`}
+                      muted={colors.foregroundMuted}
+                      foreground={colors.foreground}
+                      valueColor={snap.errorCount > 0 ? colors.statusDanger : undefined}
+                    />
+                    <StatRow
+                      label="自动重试 / 工具调用"
+                      value={`${snap.retryCount} / ${snap.toolCount}`}
+                      muted={colors.foregroundMuted}
+                      foreground={colors.foreground}
+                    />
+                  </>
+                ) : (
+                  <StatRow
+                    label="工具调用"
+                    value={formatCount(snap.toolCount)}
+                    muted={colors.foregroundMuted}
+                    foreground={colors.foreground}
+                  />
+                )}
+                {snap.p50TtftMs != null || snap.p90TtftMs != null ? (
+                  <StatRow
+                    label="TTFT P50 / P90"
+                    value={`${formatDurationZh(snap.p50TtftMs)} / ${formatDurationZh(snap.p90TtftMs)}`}
+                    muted={colors.foregroundMuted}
+                    foreground={colors.foreground}
+                  />
+                ) : null}
+              </>
+            ) : null}
+
+            {showEffortBreakdown ? (
+              <>
+                <View style={{ height: 1, backgroundColor: colors.border, marginVertical: 2 }} />
+                <Text style={{ fontSize: 11, fontWeight: "700", color: colors.foregroundMuted }}>按思考档位分布</Text>
+                {snap.byEffort.map((eff) => {
+                  const tone = effortToneColor(eff.effort, colors.foregroundMuted, colors.accent);
+                  return (
+                    <View
+                      key={eff.effort || "__unrecorded__"}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 6,
+                        paddingVertical: 2,
+                      }}
+                    >
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+                        <View
+                          style={{
+                            paddingHorizontal: 5,
+                            paddingVertical: 1,
+                            borderRadius: 4,
+                            backgroundColor: withAlpha(tone, 0.16),
+                          }}
+                        >
+                          <Text style={{ fontSize: 10, fontWeight: "700", color: tone }}>
+                            {eff.unrecorded && isOrchestrator ? "Orchestrator 托管" : eff.label}
+                          </Text>
+                        </View>
+                        <Text style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
+                          {eff.requests}次 ({eff.sharePct.toFixed(0)}%)
+                        </Text>
+                      </View>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        {eff.errorCount > 0 ? (
+                          <Text style={{ fontSize: 11, fontWeight: "700", color: colors.statusDanger, ...TABULAR_NUMS }}>
+                            {eff.errorCount}错
+                          </Text>
+                        ) : null}
+                        {eff.thinkingSharePct != null ? (
+                          <Text style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
+                            思 {eff.thinkingSharePct.toFixed(0)}%
+                          </Text>
+                        ) : null}
+                        <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foreground, ...TABULAR_NUMS }}>
+                          {eff.costUsd != null
+                            ? formatCurrency(eff.costUsd, currency)
+                            : formatTokens(eff.totalTokens, tokenUnit)}
+                        </Text>
+                      </View>
+                    </View>
+                  );
+                })}
+              </>
+            ) : null}
+
+            {snap.byResponseModel.length > 0 ? (
+              <>
+                <View style={{ height: 1, backgroundColor: colors.border, marginVertical: 2 }} />
+                <Text style={{ fontSize: 11, fontWeight: "700", color: colors.foregroundMuted }}>按实际模型分布</Text>
+                {snap.byResponseModel.map((m) => (
+                  <View
+                    key={m.key}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 6,
+                      paddingVertical: 2,
+                    }}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={{ flex: 1, fontSize: 11, fontFamily: MONO_FONT, color: colors.foreground }}
+                    >
+                      {m.responseModel}
+                    </Text>
+                    <Text style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
+                      {m.requests}次
+                      {m.errorCount > 0 ? ` · ` : ""}
+                    </Text>
+                    {m.errorCount > 0 ? (
+                      <Text style={{ fontSize: 11, fontWeight: "700", color: colors.statusDanger, ...TABULAR_NUMS }}>
+                        {m.errorCount}错
+                      </Text>
+                    ) : null}
+                    <Text style={{ fontSize: 11, color: colors.foreground, ...TABULAR_NUMS }}>
+                      {m.costUsd != null ? formatCurrency(m.costUsd, currency) : formatTokens(m.totalTokens, tokenUnit)}
+                    </Text>
+                  </View>
+                ))}
+              </>
+            ) : null}
+
+            {snap.context ? (
+              <>
+                <View style={{ height: 1, backgroundColor: colors.border, marginVertical: 2 }} />
+                <ContextBreakdownSection context={snap.context} tokenUnit={tokenUnit} colors={colors} />
+              </>
+            ) : null}
+
+            {snap.subagents ? (
+              <>
+                <View style={{ height: 1, backgroundColor: colors.border, marginVertical: 2 }} />
+                <StatRow
+                  label={`子智能体 (${snap.subagents.count})`}
+                  value={
+                    snap.subagents.requests > 0 || snap.subagents.totalTokens > 0
+                      ? `${snap.subagents.requests}次 · ${formatTokens(snap.subagents.totalTokens, tokenUnit)} · ${formatCurrency(snap.subagents.costUsd, currency)}`
+                      : `${snap.subagents.count} 个`
+                  }
+                  muted={colors.foregroundMuted}
+                  foreground={colors.foreground}
+                />
+              </>
+            ) : null}
+          </View>
+        ) : null}
+
+        {hasTiming ? (
+          <>
+            <View style={{ height: 1, backgroundColor: colors.border, marginVertical: 4 }} />
+            {snap.modelTimeMs != null || isFull ? (
+              <StatRow
+                label="模型用时"
+                value={formatDurationZh(snap.modelTimeMs)}
+                muted={colors.foregroundMuted}
+                foreground={colors.foreground}
+              />
+            ) : null}
+            {snap.toolTimeMs != null || isFull ? (
+              <StatRow
+                label="工具用时"
+                value={formatDurationZh(snap.toolTimeMs)}
+                muted={colors.foregroundMuted}
+                foreground={colors.foreground}
+              />
+            ) : null}
+            {snap.avgTtftMs != null || isFull ? (
+              <StatRow
+                label="首 Token 延迟"
+                value={formatDurationZh(snap.avgTtftMs)}
+                muted={colors.foregroundMuted}
+                foreground={colors.foreground}
+              />
+            ) : null}
+          </>
+        ) : null}
+      </ScrollView>
+    );
+  };
+}
+
+export function ContextBreakdownPopover(props: PluginButtonContentProps) {
+  const { theme, layout } = props;
+  const { colors } = theme;
+  const agentId = props.context === "agent" ? props.agentId : null;
+  useSyncExternalStore(telemetryStore.subscribe, telemetryStore.snapshot);
+  const snap = agentId ? telemetryStore.getSession(agentId) : null;
+  const settings = telemetryStore.getSettings();
+
+  return (
+    <ScrollView
+      style={{ width: layout.compact ? undefined : 300, maxHeight: 420 }}
+      contentContainerStyle={{ padding: 14, gap: 8 }}
+    >
+      <Text style={{ fontSize: 14, fontWeight: "700", color: colors.foreground }}>上下文窗口占比</Text>
+      {snap?.context ? (
+        <ContextBreakdownSection context={snap.context} tokenUnit={settings.tokenUnit} colors={colors} />
+      ) : (
+        <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>暂无上下文窗口快照。</Text>
+      )}
+    </ScrollView>
+  );
+}

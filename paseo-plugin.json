@@ -1,0 +1,16 @@
+{
+  "id": "agy-telemetry",
+  "name": "AGY Powertools Telemetry",
+  "description": "Inspect Antigravity usage, model routing, cache behavior, and per-session throughput in Paseo.",
+  "icon": "assets/icon.png",
+  "media": [],
+  "translations": {
+    "zh-CN": {
+      "name": "AGY Powertools 统计看板",
+      "description": "会话吞吐与缓存弹窗、实际路由变体追踪、成本核算与完整 Antigravity 用量统计看板。"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.20.2"
+  }
+}

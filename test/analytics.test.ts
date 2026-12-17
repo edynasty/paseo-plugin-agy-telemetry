@@ -1,0 +1,1813 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
+import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { observeAgents } from "../client/agents";
+import { TelemetryStore } from "../client/store";
+import { sessionTelemetryBatchRpc } from "../shared/contracts";
+import type { SqliteModule } from "../server/adapters/builder";
+import { clearClaudeCache, readClaudeSessionTelemetry } from "../server/adapters/claude";
+import { clearCodexCache, readCodexSessionTelemetry } from "../server/adapters/codex";
+import { clearDevinCache, readDevinSessionTelemetry } from "../server/adapters/devin";
+import { clearOmpCache, readOmpSessionTelemetry } from "../server/adapters/omp";
+import { clearOpenCodeCache, readOpenCodeSessionTelemetry } from "../server/adapters/opencode";
+import {
+  clearTurnTracker,
+  readPaseoFallbackTelemetry,
+  recordTurnEnd,
+  recordTurnStart,
+} from "../server/adapters/paseo-fallback";
+import {
+  classifyCheckpoint,
+  decodeGeneration,
+  decodeWorkspaceMetadata,
+  isStreamStallError,
+  KNOWN_MODEL_ENUMS,
+  parseOpenConversationDatabase,
+  withReadOnlySqlite,
+} from "../server/database";
+import { fields, first, milliseconds, nested, string } from "../server/protobuf";
+import {
+  annotateCacheAnomalies,
+  annotateModelRoutingSwitches,
+  classifyModelRouting,
+  describeCacheAnomaly,
+  extractEffortFromModel,
+  normalizeEffort,
+  resolveRequestSpeed,
+  robustPeakTps,
+  summarizeEfforts,
+  summarizeParentModelsWithVariants,
+  summarizeResponseModelsFlat,
+} from "../shared/analytics-math";
+import { formatProviderDisplayName, type RequestEventRow, type SessionTelemetrySnapshot } from "../shared/contracts";
+import {
+  formatComposerActionLabel,
+  formatCurrency,
+  formatDurationZh,
+  formatEffortLabel,
+  formatSpeedTriggerLabel,
+  formatSpeedTriggerTitle,
+  formatTokens,
+} from "../shared/format";
+import { estimateCacheSavingsUsd, estimateCost, resolveActiveRate } from "../shared/pricing";
+
+// ---------------------------------------------------------------------------
+// Minimal Protobuf wire encoder for unit testing protobuf/database decoders
+// ---------------------------------------------------------------------------
+
+function encodeVarint(value: number): Uint8Array {
+  const bytes: number[] = [];
+  let v = value;
+  while (v >= 0x80) {
+    bytes.push((v % 0x80) | 0x80);
+    v = Math.floor(v / 0x80);
+  }
+  bytes.push(v);
+  return Uint8Array.from(bytes);
+}
+
+function encodeFieldVarint(fieldNumber: number, value: number): Uint8Array {
+  return Buffer.concat([encodeVarint(fieldNumber * 8 + 0), encodeVarint(value)]);
+}
+
+function encodeFieldBytes(fieldNumber: number, payload: Uint8Array | string): Uint8Array {
+  const data = typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
+  return Buffer.concat([encodeVarint(fieldNumber * 8 + 2), encodeVarint(data.length), data]);
+}
+
+function makeEvent(overrides: Partial<RequestEventRow> & { id: string }): RequestEventRow {
+  const inputTokens = overrides.inputTokens ?? 2000;
+  const cacheReadTokens = overrides.cacheReadTokens ?? 10000;
+  const outputTokens = overrides.outputTokens ?? 600;
+  const model = overrides.model ?? "Gemini 4 Neon (High)";
+  const responseModel = overrides.responseModel ?? "gemini-4-neon";
+  const effort =
+    overrides.effort !== undefined ? overrides.effort : extractEffortFromModel(model, responseModel);
+  return {
+    conversationId: "conv-1",
+    source: "cli",
+    stepIndex: 1,
+    timestampMs: 1_796_000_000_000,
+    projectName: "demo",
+    projectPath: "/tmp/demo",
+    model,
+    responseModel,
+    modelEnum: 1532,
+    role: "execution",
+    kind: "generation",
+    routingKind: "matched",
+    routingBadge: "",
+    variantSwitched: false,
+    variantSwitchFrom: null,
+    effort,
+    status: "success",
+    error: "",
+    streamStall: false,
+    retries: 0,
+    retryErrors: [],
+    compacted: false,
+    tps: 150,
+    tpsMode: "stream",
+    ttftMs: 1200,
+    streamingMs: 4000,
+    durationMs: 5200,
+    inputTokens,
+    cacheReadTokens,
+    outputTokens,
+    thinkingTokens: 100,
+    responseTokens: 500,
+    totalTokens: inputTokens + cacheReadTokens + outputTokens,
+    cacheHitPct: 83.3,
+    cacheAnomaly: null,
+    cacheAnomalyDetail: null,
+    costUsd: 0.02,
+    requestId: `req-${overrides.id}`,
+    serviceTier: "standard",
+    ...overrides,
+  };
+}
+
+describe("protobuf & database decoders", () => {
+  it("reads wire fields, strings, nested maps, and Duration milliseconds accurately", () => {
+    const duration = Buffer.concat([encodeFieldVarint(1, 3), encodeFieldVarint(2, 450_000_000)]);
+    const inner = Buffer.concat([encodeFieldVarint(1, 42), encodeFieldBytes(2, "hello")]);
+    const root = Buffer.concat([encodeFieldBytes(5, inner), encodeFieldBytes(6, duration)]);
+    const map = fields(root);
+
+    assert.equal(first(nested(map, 5), 1, 0), 42);
+    assert.equal(string(nested(map, 5), 2), "hello");
+    assert.equal(milliseconds(first(map, 6)), 3450);
+  });
+
+  it("decodes synthetic Generation protobuf bytes across all extracted telemetry fields", () => {
+    const usage = Buffer.concat([
+      encodeFieldVarint(2, 1500),
+      encodeFieldVarint(3, 600),
+      encodeFieldVarint(5, 18500),
+      encodeFieldVarint(6, 1),
+      encodeFieldVarint(9, 250),
+      encodeFieldVarint(10, 350),
+      encodeFieldBytes(13, "priority"),
+    ]);
+    const context = Buffer.concat([
+      encodeFieldVarint(1, 20000),
+      encodeFieldVarint(4, 1_000_000),
+      encodeFieldBytes(
+        3,
+        encodeFieldBytes(
+          1,
+          Buffer.concat([
+            encodeFieldBytes(1, "System Prompt"),
+            encodeFieldVarint(4, 12000),
+            encodeFieldBytes(5, Buffer.concat([encodeFieldBytes(1, "skills"), encodeFieldVarint(3, 3500)])),
+          ]),
+        ),
+      ),
+    ]);
+    const reqEntry = Buffer.concat([encodeFieldBytes(1, "request_id"), encodeFieldBytes(2, "req-xyz-1")]);
+    const retryEntry = encodeFieldBytes(3, "upstream timeout");
+    const chat = Buffer.concat([
+      encodeFieldVarint(3, 1532),
+      encodeFieldBytes(4, usage),
+      encodeFieldBytes(9, encodeFieldBytes(10, context)),
+      encodeFieldBytes(11, Buffer.concat([encodeFieldVarint(1, 2), encodeFieldVarint(2, 500_000_000)])),
+      encodeFieldBytes(12, Buffer.concat([encodeFieldVarint(1, 4), encodeFieldVarint(2, 0)])),
+      encodeFieldVarint(14, 1),
+      encodeFieldBytes(17, retryEntry),
+      encodeFieldBytes(19, "gemini-4-neon-s"),
+      encodeFieldBytes(20, reqEntry),
+      encodeFieldBytes(21, "Gemini 4 Neon (High)"),
+      encodeFieldBytes(22, "models/gemini-4-neon-s-001"),
+    ]);
+    const packedSteps = Buffer.concat([encodeVarint(12), encodeVarint(14)]);
+    const planner = encodeFieldBytes(60, encodeFieldVarint(1, 1532));
+    const genBytes = Buffer.concat([
+      encodeFieldBytes(1, chat),
+      encodeFieldBytes(2, packedSteps),
+      encodeFieldBytes(3, planner),
+      encodeFieldBytes(4, "exec-001"),
+      encodeFieldBytes(5, "unexpected EOF"),
+    ]);
+
+    const decoded = decodeGeneration(0, genBytes);
+    assert.equal(decoded.executionId, "exec-001");
+    assert.equal(decoded.error, "unexpected EOF");
+    assert.deepEqual(decoded.stepIndices, [12, 14]);
+    assert.equal(decoded.modelName, "Gemini 4 Neon (High)");
+    assert.equal(decoded.responseModel, "gemini-4-neon-s");
+    assert.equal(decoded.responseModelFull, "models/gemini-4-neon-s-001");
+    assert.equal(decoded.modelEnum, 1532);
+    assert.equal(decoded.executionModelEnum, 1532);
+    assert.equal(decoded.role, "execution");
+    assert.equal(decoded.inputTokens, 1500);
+    assert.equal(decoded.cacheReadTokens, 18500);
+    assert.equal(decoded.providerInputTokens, 20000);
+    assert.equal(decoded.outputTokens, 600);
+    assert.equal(decoded.thinkingTokens, 250);
+    assert.equal(decoded.responseTokens, 350);
+    assert.equal(decoded.requestId, "req-xyz-1");
+    assert.equal(decoded.serviceTier, "priority");
+    assert.equal(decoded.retries, 1);
+    assert.deepEqual(decoded.retryErrors, ["upstream timeout"]);
+    assert.equal(decoded.ttftMs, 2500);
+    assert.equal(decoded.streamingMs, 4000);
+    assert.equal(decoded.context?.usedTokens, 20000);
+    assert.equal(decoded.context?.maxTokens, 1_000_000);
+    assert.equal(decoded.context?.categories[0]?.children[0]?.label, "skills");
+  });
+
+  it("classifies compaction checkpoints, workspace metadata, and stream-stall errors", () => {
+    const compactionPayload = encodeFieldBytes(
+      30,
+      Buffer.concat([
+        encodeFieldBytes(5, "Summary of prior 200 steps in the workspace refactoring session."),
+        encodeFieldBytes(30, encodeFieldBytes(1, "Keep tests passing")),
+      ]),
+    );
+    const compacted = classifyCheckpoint(compactionPayload, { hasPayload: true });
+    assert.equal(compacted.isCompaction, true);
+    assert.ok(compacted.summaryTokens >= 500);
+
+    const nonCompacted = classifyCheckpoint(encodeFieldBytes(30, encodeFieldVarint(1, 9)), { hasPayload: true });
+    assert.equal(nonCompacted.isCompaction, false);
+
+    const meta = encodeFieldBytes(1, encodeFieldBytes(1, "file:///Users/dev/my%20project/"));
+    const ws = decodeWorkspaceMetadata(meta);
+    assert.deepEqual(ws, { name: "my project", path: "/Users/dev/my project" });
+
+    assert.equal(isStreamStallError("stream interrupted: unexpected EOF"), true);
+    assert.equal(isStreamStallError("请求超时"), true);
+    assert.equal(isStreamStallError("invalid API key"), false);
+  });
+});
+
+describe("analytics-math", () => {
+  it("resolves stream speed, whole fallback, and rejects buffered-tail-flush spikes", () => {
+    const streamed = resolveRequestSpeed({
+      outputTokens: 600,
+      ttftMs: 1000,
+      streamingMs: 4000,
+    });
+    assert.equal(streamed.tpsMode, "stream");
+    assert.equal(streamed.tps, 150);
+
+    const wholeFallback = resolveRequestSpeed({
+      outputTokens: 15,
+      ttftMs: 2000,
+      streamingMs: 300,
+      durationMs: 2300,
+    });
+    assert.equal(wholeFallback.tpsMode, "whole");
+    assert.equal(wholeFallback.tps, 6.5);
+
+    const bufferedTail = resolveRequestSpeed({
+      outputTokens: 1000,
+      ttftMs: 9500,
+      streamingMs: 400,
+      durationMs: 9900,
+    });
+    assert.equal(bufferedTail.isStreamed, false);
+    assert.equal(bufferedTail.tpsMode, "whole");
+    assert.equal(bufferedTail.tps, 101);
+  });
+
+  it("computes robustPeakTps with sustained filter and Tukey IQR outlier fence", () => {
+    const peak = robustPeakTps([
+      { outputTokens: 500, ttftMs: 600, streamingMs: 3500, tpsDurationMs: 3500, tps: 140, wholeTps: 122, tpsMode: "stream" },
+      { outputTokens: 500, ttftMs: 600, streamingMs: 3400, tpsDurationMs: 3400, tps: 150, wholeTps: 125, tpsMode: "stream" },
+      { outputTokens: 500, ttftMs: 600, streamingMs: 3300, tpsDurationMs: 3300, tps: 155, wholeTps: 128, tpsMode: "stream" },
+      { outputTokens: 500, ttftMs: 600, streamingMs: 3200, tpsDurationMs: 3200, tps: 160, wholeTps: 132, tpsMode: "stream" },
+      { outputTokens: 500, ttftMs: 600, streamingMs: 3100, tpsDurationMs: 3100, tps: 165, wholeTps: 135, tpsMode: "stream" },
+      // Sub-3s burst excluded by sustained filter
+      { outputTokens: 800, ttftMs: 500, streamingMs: 1200, tpsDurationMs: 1200, tps: 666.7, wholeTps: 470, tpsMode: "stream" },
+      // Sustained (>= 3s) artificial burst outlier rejected by Tukey IQR fence (wholeTps 198.7 < 967.7 * 0.5)
+      { outputTokens: 3000, ttftMs: 12000, streamingMs: 3100, tpsDurationMs: 3100, tps: 967.7, wholeTps: 198.7, tpsMode: "stream" },
+    ]);
+    assert.equal(peak, 165);
+  });
+
+  it("classifies matched models, routing variants, orchestrator aliases, and mismatches", () => {
+    assert.equal(classifyModelRouting({ model: "Gemini 4 Neon (High)", responseModel: "gemini-4-neon" }).kind, "matched");
+
+    const variant = classifyModelRouting({ model: "Gemini 4 Neon (High)", responseModel: "gemini-4-neon-control" });
+    assert.equal(variant.kind, "variant");
+    assert.equal(variant.badge, "control");
+
+    const shortVariant = classifyModelRouting({ model: "Gemini 4 Neon (High)", responseModel: "gemini-4-neon-a" });
+    assert.equal(shortVariant.kind, "variant");
+    assert.equal(shortVariant.badge, "-a");
+
+    const orchAlias = classifyModelRouting({
+      model: "Orchestrator (Argon)",
+      responseModel: "gemini-pro-orchestrator-g1-pro",
+    });
+    assert.equal(orchAlias.kind, "matched");
+
+    const workerAlias = classifyModelRouting({
+      model: "Gemini 4 Hydrogen (Orchestrator)",
+      modelEnum: 1669,
+      responseModel: "gemini-flash-worker-agy",
+    });
+    assert.equal(workerAlias.kind, "matched");
+
+    const mismatch = classifyModelRouting({ model: "Gemini 4 Neon (High)", responseModel: "claude-sonnet-5-5" });
+    assert.equal(mismatch.kind, "mismatch");
+    assert.equal(mismatch.badge, "异族");
+  });
+
+  it("detects cleared/dropped/missed cache anomalies and suppresses post-compaction resets", () => {
+    const t0 = 1_796_000_000_000;
+    const rows: RequestEventRow[] = [
+      makeEvent({ id: "r1", timestampMs: t0, inputTokens: 2000, cacheReadTokens: 18000 }),
+      makeEvent({ id: "r2", timestampMs: t0 + 15_000, inputTokens: 20000, cacheReadTokens: 0 }),
+      makeEvent({ id: "r3", timestampMs: t0 + 30_000, inputTokens: 20000, cacheReadTokens: 0 }),
+      makeEvent({ id: "r4", timestampMs: t0 + 45_000, inputTokens: 2000, cacheReadTokens: 18000 }),
+      makeEvent({ id: "r5", timestampMs: t0 + 60_000, inputTokens: 17500, cacheReadTokens: 2500 }),
+      // Compaction resets baseline cleanly: no anomaly flagged on r6
+      makeEvent({ id: "r6", timestampMs: t0 + 75_000, inputTokens: 15000, cacheReadTokens: 0, compacted: true }),
+    ];
+
+    const anomalies = annotateCacheAnomalies(rows);
+    assert.equal(anomalies.get("r2")?.kind, "cleared");
+    assert.equal(anomalies.get("r3")?.kind, "missed");
+    assert.equal(anomalies.get("r5")?.kind, "dropped");
+    assert.equal(anomalies.has("r6"), false);
+    assert.ok(describeCacheAnomaly(anomalies.get("r2"))?.includes("归零"));
+  });
+
+  it("annotates within-conversation routing switches and aggregates Image-2 flat & parent views", () => {
+    const t0 = 1_796_000_000_000;
+    const rows: RequestEventRow[] = [
+      makeEvent({ id: "a1", timestampMs: t0, responseModel: "gemini-4-neon", inputTokens: 1000, cacheReadTokens: 9000, outputTokens: 500 }),
+      makeEvent({
+        id: "a2",
+        timestampMs: t0 + 10_000,
+        responseModel: "gemini-4-neon-a",
+        routingKind: "variant",
+        routingBadge: "-a",
+        status: "error",
+        outputTokens: 0,
+        inputTokens: 1200,
+        cacheReadTokens: 0,
+      }),
+      makeEvent({
+        id: "a3",
+        timestampMs: t0 + 20_000,
+        responseModel: "gemini-4-neon-control",
+        routingKind: "variant",
+        routingBadge: "control",
+        inputTokens: 800,
+        cacheReadTokens: 7200,
+        outputTokens: 400,
+      }),
+    ];
+
+    const switches = annotateModelRoutingSwitches(rows);
+    assert.deepEqual(switches.get("a2"), { from: "gemini-4-neon", to: "gemini-4-neon-a" });
+    assert.deepEqual(switches.get("a3"), { from: "gemini-4-neon-a", to: "gemini-4-neon-control" });
+
+    const flat = summarizeResponseModelsFlat(rows);
+    assert.equal(flat.length, 3);
+    const variantA = flat.find((r) => r.responseModel === "gemini-4-neon-a");
+    assert.equal(variantA?.requests, 1);
+    assert.equal(variantA?.errorCount, 1);
+
+    const grouped = summarizeParentModelsWithVariants(rows);
+    assert.equal(grouped.length, 1);
+    assert.equal(grouped[0].modelId, "gemini-4-neon");
+    assert.equal(grouped[0].variantCount, 3);
+    assert.equal(grouped[0].errorCount, 1);
+  });
+});
+
+describe("pricing & formatting", () => {
+  it("switches promo vs standard rates across 2026-12-01 and maps orchestrator roles", () => {
+    const preCutoff = new Date("2026-11-25T12:00:00Z").getTime();
+    const postCutoff = new Date("2026-12-05T12:00:00Z").getTime();
+
+    assert.equal(
+      resolveActiveRate({ model: "Gemini 4 Argon (High)", timestampMs: preCutoff }, undefined, { pricingMode: "promo" })?.input,
+      2,
+    );
+    assert.equal(
+      resolveActiveRate({ model: "Gemini 4 Argon (High)", timestampMs: postCutoff }, undefined, { pricingMode: "promo" })?.input,
+      4,
+    );
+    assert.equal(
+      resolveActiveRate({ model: "Gemini 4 Argon (High)", timestampMs: preCutoff }, undefined, { pricingMode: "standard" })?.input,
+      4,
+    );
+
+    const cost = estimateCost(
+      {
+        model: "Orchestrator",
+        role: "execution",
+        inputTokens: 1_000_000,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+      },
+      { pricingMode: "promo" },
+    );
+    assert.equal(cost, 1.5);
+
+    const saved = estimateCacheSavingsUsd(
+      [
+        {
+          model: "Gemini 4 Neon (High)",
+          cacheReadTokens: 1_000_000,
+        },
+      ],
+      { pricingMode: "promo" },
+    );
+    assert.equal(saved, 2.85);
+  });
+
+  it("formats kmb vs wan tokens, currencies, and zh durations", () => {
+    assert.equal(formatTokens(1_300_000, "kmb"), "1.3M");
+    assert.equal(formatTokens(25_000_000_000, "kmb"), "25B");
+    assert.equal(formatTokens(1_300_000, "wan"), "130万");
+    assert.equal(formatCurrency(1.21, "USD"), "$1.21");
+    assert.equal(formatCurrency(10, "CNY"), "¥72.50");
+    assert.equal(formatCurrency(1, "JPY"), "¥154");
+    assert.equal(formatDurationZh(310_000), "5分10秒");
+    assert.equal(formatDurationZh(16_000), "16秒");
+    assert.equal(formatDurationZh(6300), "6.3秒");
+  });
+
+  it("formats speed trigger labels for header vs compact composer placements", () => {
+    assert.equal(
+      formatSpeedTriggerLabel(
+        { requests: 0, latestTps: 150, avgTps: 140, routingKind: "matched", routingBadge: "" },
+        "header",
+      ),
+      null,
+    );
+    assert.equal(
+      formatSpeedTriggerLabel(
+        { requests: 5, latestTps: 285.2, avgTps: 210, routingKind: "matched", routingBadge: "" },
+        "header",
+      ),
+      "285.2 tok/s",
+    );
+    assert.equal(
+      formatSpeedTriggerLabel(
+        { requests: 5, latestTps: 285.2, avgTps: 210, routingKind: "matched", routingBadge: "" },
+        "composer",
+      ),
+      "285/s",
+    );
+    assert.equal(
+      formatSpeedTriggerLabel(
+        { requests: 5, latestTps: null, avgTps: 150.4, routingKind: "variant", routingBadge: "-s" },
+        "composer",
+      ),
+      "150/s·-s",
+    );
+    assert.equal(
+      formatSpeedTriggerLabel(
+        { requests: 3, latestTps: null, avgTps: 120.1, routingKind: "mismatch", routingBadge: "" },
+        "header",
+      ),
+      "120.1 tok/s · 异族",
+    );
+    assert.equal(
+      formatSpeedTriggerTitle({
+        requests: 3,
+        latestTps: 285.2,
+        avgTps: 200,
+        latestResponseModel: "gemini-4-neon-s",
+        requestedModel: "Gemini 4 Neon",
+      }),
+      "会话统计 · 285.2 tok/s · gemini-4-neon-s",
+    );
+    assert.equal(formatComposerActionLabel(null), "AGY 统计");
+    assert.equal(
+      formatComposerActionLabel({ requests: 0, latestTps: 150, avgTps: 140, contextUsedPercent: 39.3 }),
+      "AGY 统计",
+    );
+    assert.equal(
+      formatComposerActionLabel({ requests: 5, latestTps: 171.3, avgTps: 150, contextUsedPercent: 39.3 }),
+      "39% · 171/s",
+    );
+    assert.equal(
+      formatComposerActionLabel({ requests: 5, latestTps: null, avgTps: 150.4, contextUsedPercent: null }),
+      "150/s",
+    );
+    assert.equal(
+      formatComposerActionLabel({ requests: 3, latestTps: null, avgTps: null, contextUsedPercent: 12.6 }),
+      "13% · 3次",
+    );
+  });
+});
+
+describe("withReadOnlySqlite", () => {
+  function createMockSqlite() {
+    const calls: Array<{ target: string; options: unknown }> = [];
+    class MockDatabaseSync {
+      constructor(target: string, options?: unknown) {
+        calls.push({ target, options });
+      }
+      prepare() {
+        return { get: () => ({ schema_version: 1 }) };
+      }
+      exec() {
+        /* noop */
+      }
+      close() {
+        /* noop */
+      }
+    }
+    return {
+      calls,
+      sqlite: { DatabaseSync: MockDatabaseSync } as unknown as Parameters<typeof withReadOnlySqlite>[0],
+    };
+  }
+
+  it("opens closed DBs immutably, live WAL+SHM DBs directly read-only, and oversized orphan WAL DBs immutably", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-tel-wal-test-"));
+    try {
+      // 1. Closed DB (no -wal)
+      const closedDb = join(dir, "closed.db");
+      writeFileSync(closedDb, "1234567890");
+      const mockClosed = createMockSqlite();
+      const closedRes = withReadOnlySqlite(mockClosed.sqlite, closedDb, (_db, stamp) => ({ stamp }));
+      assert.ok(closedRes);
+      assert.ok(closedRes.stamp.endsWith("|"));
+      assert.deepEqual(mockClosed.calls, [
+        { target: `${pathToFileURL(closedDb).href}?mode=ro&immutable=1`, options: { readOnly: true } },
+      ]);
+      assert.equal(existsSync(`${closedDb}-wal`), false);
+      assert.equal(existsSync(`${closedDb}-shm`), false);
+
+      // 2. Live WAL + SHM DB exceeding maxStageBytes -> direct read-only with timeout, no staging
+      const liveDb = join(dir, "live.db");
+      writeFileSync(liveDb, "1234567890");
+      writeFileSync(`${liveDb}-wal`, "wal-payload");
+      writeFileSync(`${liveDb}-shm`, "shm-index");
+      const mockLive = createMockSqlite();
+      const liveRes = withReadOnlySqlite(
+        mockLive.sqlite,
+        liveDb,
+        (_db, stamp) => ({ stamp }),
+        { maxStageBytes: 4 },
+      );
+      assert.ok(liveRes);
+      assert.match(liveRes.stamp, /^.+:.+\|.+:.+$/);
+      assert.deepEqual(mockLive.calls, [
+        { target: liveDb, options: { readOnly: true, timeout: 1000 } },
+      ]);
+
+      // 3. Orphan WAL DB (no -shm) exceeding maxStageBytes -> falls back to immutable without creating -shm
+      const orphanDb = join(dir, "orphan.db");
+      writeFileSync(orphanDb, "1234567890");
+      writeFileSync(`${orphanDb}-wal`, "wal-payload");
+      const mockOrphan = createMockSqlite();
+      const orphanRes = withReadOnlySqlite(
+        mockOrphan.sqlite,
+        orphanDb,
+        (_db, stamp) => ({ stamp }),
+        { maxStageBytes: 4 },
+      );
+      assert.ok(orphanRes);
+      assert.match(orphanRes.stamp, /^.+:.+\|.+:.+$/);
+      assert.equal(existsSync(`${orphanDb}-shm`), false);
+      assert.deepEqual(mockOrphan.calls, [
+        { target: `${pathToFileURL(orphanDb).href}?mode=ro&immutable=1`, options: { readOnly: true } },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+function makeSessionSnapshot(
+  agentId: string,
+  conversationId: string,
+  updatedAtMs: number,
+  requests = 5,
+): SessionTelemetrySnapshot {
+  return {
+    agentId,
+    conversationId,
+    provider: "antigravity",
+    providerLabel: "AGY",
+    telemetryTier: "full",
+    supportsDashboard: true,
+    source: "cli",
+    turnCount: 1,
+    stepCount: 5,
+    requestedModel: "Gemini 4 Neon",
+    latestResponseModel: "gemini-4-neon-s",
+    routingKind: "matched",
+    routingBadge: "",
+    variantSwitched: false,
+    distinctResponseModels: ["gemini-4-neon-s"],
+    totalTokens: 1000,
+    inputTokens: 200,
+    cacheReadTokens: 600,
+    outputTokens: 200,
+    thinkingTokens: 100,
+    responseTokens: 100,
+    cacheHitPct: 75,
+    costUsd: 0.01,
+    cacheSavingsUsd: 0.02,
+    avgTps: 150,
+    peakTps: 200,
+    latestTps: 160,
+    latestTpsMode: "stream",
+    latestOutputTokens: 100,
+    latestTtftMs: 500,
+    latestRetries: 0,
+    recentSeries: [],
+    requests,
+    successCount: requests,
+    errorCount: 0,
+    retryCount: 0,
+    toolCount: 1,
+    modelTimeMs: 1000,
+    toolTimeMs: 200,
+    avgTtftMs: 500,
+    p50TtftMs: 500,
+    p90TtftMs: 500,
+    latestEffort: "",
+    byEffort: [],
+    byResponseModel: [],
+    context: null,
+    subagents: null,
+    updatedAtMs,
+  };
+}
+
+describe("telemetry-store", () => {
+  it("switches resolved session when changing workspaces via visible-agent mount lifecycle", () => {
+    const store = new TelemetryStore();
+    const snapA = makeSessionSnapshot("agent-a", "conv-a", 1000);
+    const snapB = makeSessionSnapshot("agent-b", "conv-b", 900);
+    const composerObj = { context: "agent" };
+
+    store.trackAgent("agent-a");
+    store.trackAgent("agent-b");
+    store.setSession("agent-a", snapA);
+    store.setSession("agent-b", snapB);
+
+    store.mountVisibleAgent("agent-a");
+    assert.equal(store.resolveComposerSession(composerObj)?.conversationId, "conv-a");
+
+    store.unmountVisibleAgent("agent-a");
+    store.mountVisibleAgent("agent-b");
+    assert.equal(store.resolveComposerSession(composerObj)?.conversationId, "conv-b");
+  });
+
+  it("matches exact split-pane composers when multiple Antigravity agents are visible", () => {
+    const store = new TelemetryStore();
+    const snapLeft = makeSessionSnapshot("agent-left", "conv-left", 1000);
+    const snapRight = makeSessionSnapshot("agent-right", "conv-right", 2000);
+    const composerLeft = { id: "composer-left" };
+    const composerRight = { id: "composer-right" };
+
+    store.trackAgent("agent-left");
+    store.trackAgent("agent-right");
+    store.setSession("agent-left", snapLeft);
+    store.setSession("agent-right", snapRight);
+
+    store.mountVisibleAgent("agent-left");
+    store.mountVisibleAgent("agent-right");
+
+    const getComposers = (agentId: string) =>
+      agentId === "agent-left" ? [composerLeft] : agentId === "agent-right" ? [composerRight] : [];
+
+    assert.equal(store.resolveComposerSession(composerLeft, getComposers)?.conversationId, "conv-left");
+    assert.equal(store.resolveComposerSession(composerRight, getComposers)?.conversationId, "conv-right");
+  });
+
+  it("returns null instead of leaking another workspace when a newly visible Antigravity agent has no snapshot yet", () => {
+    const store = new TelemetryStore();
+    const snapOther = makeSessionSnapshot("agent-other", "conv-other", 5000);
+    const composerNew = { id: "composer-new" };
+
+    store.trackAgent("agent-other");
+    store.setSession("agent-other", snapOther);
+    store.setLastFocusedAgent("agent-other");
+
+    store.trackAgent("agent-new");
+    store.mountVisibleAgent("agent-new");
+
+    assert.equal(
+      store.resolveComposerSession(composerNew, (id) => (id === "agent-new" ? [composerNew] : [])),
+      null,
+    );
+
+    // Even when composer lookup is unavailable, visibleAgy points to agent-new (not agent-other)
+    assert.equal(store.resolveComposerSession(composerNew), null);
+  });
+
+  it("falls back to getLastFocusedSession when no visibleAgents are tracked", () => {
+    const store = new TelemetryStore();
+    const snapOlder = makeSessionSnapshot("agent-1", "conv-1", 1000);
+    const snapNewer = makeSessionSnapshot("agent-2", "conv-2", 2000);
+
+    store.trackAgent("agent-1");
+    store.trackAgent("agent-2");
+    store.setSession("agent-1", snapOlder);
+    store.setSession("agent-2", snapNewer);
+    store.setLastFocusedAgent("agent-1");
+
+    assert.equal(store.resolveComposerSession({})?.conversationId, "conv-1");
+
+    store.deleteSession("agent-1");
+    assert.equal(store.resolveComposerSession({})?.conversationId, "conv-2");
+  });
+
+  it("batches trackAgentsBatch, setSessionsBatch, setWorkspaceActiveAgentsBatch, and deleteSessionsBatch into single emits", () => {
+    const store = new TelemetryStore();
+    let emits = 0;
+    const unsub = store.subscribe(() => {
+      emits += 1;
+    });
+
+    store.trackAgentsBatch(["a1", "a2", "a3"]);
+    assert.equal(emits, 1);
+    store.trackAgentsBatch(["a1", "a2"]);
+    assert.equal(emits, 1);
+
+    const s1 = makeSessionSnapshot("a1", "c1", 100);
+    const s2 = makeSessionSnapshot("a2", "c2", 200);
+    store.setSessionsBatch([
+      ["a1", s1],
+      ["a2", s2],
+      ["a3", null],
+    ]);
+    assert.equal(emits, 2);
+
+    store.setSessionsBatch([
+      ["a1", makeSessionSnapshot("a1", "c1", 100)],
+      ["a2", makeSessionSnapshot("a2", "c2", 200)],
+    ]);
+    assert.equal(emits, 2);
+
+    store.setWorkspaceActiveAgentsBatch([
+      ["ws-1", "a1"],
+      ["ws-2", "a2"],
+    ]);
+    assert.equal(emits, 3);
+    assert.equal(store.getWorkspaceActiveAgent("ws-1"), "a1");
+    assert.equal(store.getWorkspaceActiveAgent("ws-2"), "a2");
+
+    store.setWorkspaceActiveAgentsBatch([["ws-1", "a1"]], ["ws-2"]);
+    assert.equal(emits, 4);
+    assert.equal(store.getWorkspaceActiveAgent("ws-2"), null);
+
+    store.deleteSessionsBatch(["a1", "a2", "a3"]);
+    assert.equal(emits, 5);
+    assert.equal(store.getSession("a1"), undefined);
+
+    unsub();
+  });
+
+  it("guards emit() against re-entrant subscriber feedback without stack overflow", () => {
+    const store = new TelemetryStore();
+    let calls = 0;
+    const unsub = store.subscribe(() => {
+      calls += 1;
+      store.setLastFocusedAgent(calls % 2 === 0 ? "agent-a" : "agent-b");
+    });
+
+    store.setLastFocusedAgent("agent-a");
+    assert.ok(calls >= 1 && calls <= 8);
+
+    unsub();
+  });
+});
+
+async function flushMicrotasks(ticks = 6): Promise<void> {
+  for (let i = 0; i < ticks; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+describe("observe-agents", () => {
+  it("handles multi-workspace cold-start snapshot without stack overflow and skips workspaceLayout watchers in composer mode", async () => {
+    const { telemetryStore } = await import("../client/store");
+    telemetryStore.clear();
+
+    const batchCalls: string[][] = [];
+    let workspaceLayoutCalls = 0;
+    let snapshotDelivered = false;
+
+    const mockClient = {
+      async rpc(def: { id?: string }, input: any) {
+        if (def === sessionTelemetryBatchRpc) {
+          batchCalls.push([...input.agentIds]);
+          return {
+            sessions: {
+              "agent-1": makeSessionSnapshot("agent-1", "conv-1", 100),
+              "agent-2": makeSessionSnapshot("agent-2", "conv-2", 200),
+              "agent-3": makeSessionSnapshot("agent-3", "conv-3", 300),
+            },
+          };
+        }
+        return {
+          status: "ready",
+          values: {
+            currency: "USD",
+            tokenUnit: "kmb",
+            pricingMode: "promo",
+            includeDesktopApp: true,
+            showSpeedPill: true,
+            speedPillPlacement: "composer",
+            showContextPill: false,
+          },
+        };
+      },
+      paseo: {
+        agents: {
+          async list() {
+            return {
+              subscription: {
+                subscribe(handlers: {
+                  snapshot: (evt: { entries: Array<{ agent: any }> }) => void;
+                  update: (msg: any) => void;
+                  error: () => void;
+                }) {
+                  handlers.snapshot({
+                    entries: [
+                      { agent: { id: "agent-1", workspaceId: "ws-1", provider: "antigravity", status: "running" } },
+                      { agent: { id: "agent-2", workspaceId: "ws-2", provider: "codex", status: "running" } },
+                      { agent: { id: "agent-3", workspaceId: "ws-3", provider: "claude", status: "idle" } },
+                    ],
+                  });
+                  snapshotDelivered = true;
+                  return () => {};
+                },
+                async release() {},
+              },
+            };
+          },
+        },
+      },
+      workspaceLayout() {
+        workspaceLayoutCalls += 1;
+        return {
+          get() {
+            return { tabs: [], panes: [], focusedTabId: null };
+          },
+          subscribe() {
+            return () => {};
+          },
+        };
+      },
+      addComposerPill() {
+        return { update() {}, remove() {} };
+      },
+      addHeaderButton() {
+        return { update() {}, remove() {} };
+      },
+    } as unknown as PluginClientContext;
+
+    const DummyPopover = () => null;
+    const stop = observeAgents(mockClient, {
+      SessionStatsPopover: DummyPopover,
+      ContextBreakdownPopover: DummyPopover,
+    });
+
+    try {
+      await flushMicrotasks(12);
+      assert.equal(snapshotDelivered, true);
+      assert.equal(workspaceLayoutCalls, 0);
+      assert.equal(batchCalls.length, 1);
+      assert.deepEqual(batchCalls[0], ["agent-1", "agent-2", "agent-3"]);
+      assert.equal(telemetryStore.getSession("agent-1")?.conversationId, "conv-1");
+      assert.equal(telemetryStore.getSession("agent-2")?.conversationId, "conv-2");
+      assert.equal(telemetryStore.getSession("agent-3")?.conversationId, "conv-3");
+    } finally {
+      stop();
+      telemetryStore.clear();
+    }
+  });
+
+  it("populates workspaceActiveAgents and registers header buttons across multiple workspaces when speedPillPlacement is header", async () => {
+    const { telemetryStore } = await import("../client/store");
+    telemetryStore.clear();
+
+    const headerButtonsAdded: string[] = [];
+
+    const mockClient = {
+      async rpc(def: { id?: string }, input: any) {
+        if (def === sessionTelemetryBatchRpc) {
+          return {
+            sessions: {
+              "agent-1": makeSessionSnapshot("agent-1", "conv-1", 100),
+              "agent-2": makeSessionSnapshot("agent-2", "conv-2", 200),
+              "agent-3": makeSessionSnapshot("agent-3", "conv-3", 300),
+            },
+          };
+        }
+        return {
+          status: "ready",
+          values: {
+            currency: "USD",
+            tokenUnit: "kmb",
+            pricingMode: "promo",
+            includeDesktopApp: true,
+            showSpeedPill: true,
+            speedPillPlacement: "header",
+            showContextPill: false,
+          },
+        };
+      },
+      paseo: {
+        agents: {
+          async list() {
+            return {
+              subscription: {
+                subscribe(handlers: {
+                  snapshot: (evt: { entries: Array<{ agent: any }> }) => void;
+                }) {
+                  handlers.snapshot({
+                    entries: [
+                      { agent: { id: "agent-1", workspaceId: "ws-1", provider: "antigravity", status: "running" } },
+                      { agent: { id: "agent-2", workspaceId: "ws-2", provider: "codex", status: "running" } },
+                      { agent: { id: "agent-3", workspaceId: "ws-3", provider: "claude", status: "running" } },
+                    ],
+                  });
+                  return () => {};
+                },
+                async release() {},
+              },
+            };
+          },
+        },
+      },
+      workspaceLayout() {
+        return {
+          get() {
+            return { tabs: [], panes: [], focusedTabId: null };
+          },
+          subscribe() {
+            return () => {};
+          },
+        };
+      },
+      addComposerPill() {
+        return { update() {}, remove() {} };
+      },
+      addHeaderButton(contrib: { workspaceId: string }) {
+        headerButtonsAdded.push(contrib.workspaceId);
+        return { update() {}, remove() {} };
+      },
+    } as unknown as PluginClientContext;
+
+    const DummyPopover = () => null;
+    const stop = observeAgents(mockClient, {
+      SessionStatsPopover: DummyPopover,
+      ContextBreakdownPopover: DummyPopover,
+    });
+
+    try {
+      await flushMicrotasks(12);
+      assert.equal(telemetryStore.getWorkspaceActiveAgent("ws-1"), "agent-1");
+      assert.equal(telemetryStore.getWorkspaceActiveAgent("ws-2"), "agent-2");
+      assert.equal(telemetryStore.getWorkspaceActiveAgent("ws-3"), "agent-3");
+      assert.deepEqual(headerButtonsAdded.sort(), ["ws-1", "ws-2", "ws-3"]);
+    } finally {
+      stop();
+      telemetryStore.clear();
+    }
+  });
+});
+
+function createTestSqlite(): { sqlite: SqliteModule; openWritable: (path: string) => any } {
+  const req = createRequire(import.meta.url);
+  const builtin = (process as unknown as { getBuiltinModule?: (id: string) => any }).getBuiltinModule?.(
+    "node:sqlite",
+  );
+  if (builtin?.DatabaseSync) {
+    return {
+      sqlite: builtin as SqliteModule,
+      openWritable: (p: string) => new builtin.DatabaseSync(p),
+    };
+  }
+  const bunSqlite = req("bun:sqlite") as {
+    Database: new (path: string, opts?: { readonly?: boolean; readwrite?: boolean; create?: boolean }) => any;
+  };
+  class BunDatabaseSync {
+    private readonly db: any;
+    constructor(target: string, options?: { readOnly?: boolean }) {
+      this.db = new bunSqlite.Database(
+        target,
+        options?.readOnly ? { readonly: true } : { readwrite: true, create: true },
+      );
+    }
+    prepare(sql: string) {
+      return this.db.prepare(sql);
+    }
+    exec(sql: string) {
+      return this.db.exec(sql);
+    }
+    close() {
+      return this.db.close();
+    }
+  }
+  return {
+    sqlite: { DatabaseSync: BunDatabaseSync } as unknown as SqliteModule,
+    openWritable: (p: string) => new bunSqlite.Database(p, { readwrite: true, create: true }),
+  };
+}
+
+describe("multi-provider formatters, pricing & adapters", () => {
+  it("formats provider names and multi-tier composer/header trigger labels", () => {
+    assert.equal(formatProviderDisplayName("antigravity"), "AGY");
+    assert.equal(formatProviderDisplayName("omp"), "OMP");
+    assert.equal(formatProviderDisplayName("devin-acp"), "Devin");
+    assert.equal(formatProviderDisplayName("codex"), "Codex");
+    assert.equal(formatProviderDisplayName("opencode"), "OpenCode");
+    assert.equal(formatProviderDisplayName("claude"), "Claude");
+
+    assert.equal(
+      formatSpeedTriggerLabel(
+        { requests: 0, totalTokens: 48_200, latestTps: null, avgTps: null, routingKind: "matched", routingBadge: "" },
+        "composer",
+      ),
+      "48.2k",
+    );
+    assert.equal(
+      formatSpeedTriggerLabel(
+        { requests: 0, totalTokens: 0, turnCount: 3, stepCount: 12, latestTps: null, avgTps: null, routingKind: "matched", routingBadge: "" },
+        "composer",
+      ),
+      "3轮·12步",
+    );
+    assert.equal(
+      formatSpeedTriggerTitle({
+        requests: 2,
+        latestTps: null,
+        avgTps: null,
+        totalTokens: 120_000,
+        latestResponseModel: "gpt-5.4",
+        requestedModel: "gpt-5.4",
+        providerLabel: "Codex",
+      }),
+      "会话统计 (Codex) · 120k tok · gpt-5.4",
+    );
+  });
+
+  it("strips provider routing prefixes while preserving AGY claude-opus-5-5 rates", () => {
+    assert.equal(resolveActiveRate({ model: "local-anthropic/combo/claude-haiku-5-5" })?.input, 1);
+    assert.equal(resolveActiveRate({ model: "codex-aeon/gpt-5.4" })?.input, 2.5);
+    assert.equal(resolveActiveRate({ model: "fusion-claude-opus-5-max-sidekick-swe-2-1-medium" })?.input, 5);
+    assert.equal(resolveActiveRate({ model: "Claude Opus 5.5 (High)" }, undefined, { pricingMode: "promo" })?.input, 4);
+  });
+
+  it("reads OMP/Pi JSONL with exact tokens, stream speed, native cost, and tool duration", () => {
+    clearOmpCache();
+    const dir = mkdtempSync(join(tmpdir(), "agy-tel-omp-"));
+    try {
+      const subDir = join(dir, "-tmp-demo");
+      mkdirSync(subDir, { recursive: true });
+      const file = join(subDir, "2026-12-07T00-00-00-000Z_omp-sess-1.jsonl");
+      writeFileSync(
+        file,
+        [
+          JSON.stringify({ type: "session", id: "omp-sess-1" }),
+          JSON.stringify({ type: "message", timestamp: "2026-12-07T00:00:01.000Z", message: { role: "user", content: "hi" } }),
+          JSON.stringify({
+            type: "message",
+            timestamp: "2026-12-07T00:00:07.000Z",
+            message: {
+              role: "assistant",
+              model: "combo/claude-haiku-5-5",
+              usage: { input: 100, output: 400, cacheRead: 1000, cacheWrite: 200, totalTokens: 1700, reasoningTokens: 50, cost: { total: 0.012 } },
+              duration: 5000,
+              ttft: 1000,
+              timestamp: 1796601602000,
+              stopReason: "toolUse",
+            },
+          }),
+          JSON.stringify({
+            type: "message",
+            timestamp: "2026-12-07T00:00:09.500Z",
+            message: { role: "toolResult", toolName: "read", timestamp: "2026-12-07T00:00:09.500Z" },
+          }),
+        ].join("\n"),
+      );
+
+      const snap = readOmpSessionTelemetry({
+        agentId: "agent-omp",
+        sessionId: "omp-sess-1",
+        nativeHandle: file,
+        provider: "omp",
+        model: null,
+        pricingMode: "promo",
+      });
+      assert.ok(snap);
+      assert.equal(snap.providerLabel, "OMP");
+      assert.equal(snap.supportsDashboard, false);
+      assert.equal(snap.turnCount, 1);
+      assert.equal(snap.toolCount, 1);
+      assert.equal(snap.inputTokens, 300);
+      assert.equal(snap.cacheReadTokens, 1000);
+      assert.equal(snap.outputTokens, 400);
+      assert.equal(snap.totalTokens, 1700);
+      assert.equal(snap.costUsd, 0.012);
+      assert.equal(snap.avgTps, 100);
+      assert.equal(snap.toolTimeMs, 2500);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads Devin SQLite and deduplicates repeated message_nodes by request_id", () => {
+    clearDevinCache();
+    const { sqlite, openWritable } = createTestSqlite();
+    const dir = mkdtempSync(join(tmpdir(), "agy-tel-devin-"));
+    try {
+      const dbPath = join(dir, "sessions.db");
+      const db = openWritable(dbPath);
+      db.exec(`
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, working_directory TEXT, backend_type TEXT, model TEXT, agent_mode TEXT, created_at INTEGER, last_activity_at INTEGER, metadata TEXT);
+        CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, node_id INTEGER, parent_node_id INTEGER, chat_message TEXT, created_at INTEGER, metadata TEXT);
+        CREATE TABLE subagent_heads (session_id TEXT, agent_id TEXT, chain_node_id INTEGER, updated_at INTEGER);
+        CREATE TABLE tool_call_state (session_id TEXT, tool_call_id TEXT, tool_call_json TEXT, tool_call_update_json TEXT, source_node_ids TEXT);
+      `);
+      db.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+        "devin-slug-1",
+        "/tmp",
+        "acp",
+        "fusion-claude-opus-5-max-sidekick-swe-2-1-medium",
+        "bypass",
+        1796600000,
+        1796600100,
+        "{}",
+      );
+      const userMsg = JSON.stringify({ message_id: "u1", role: "user", metadata: { is_user_input: true } });
+      const assistantMsg = JSON.stringify({
+        message_id: "a1",
+        role: "assistant",
+        metadata: {
+          request_id: "req-dup-1",
+          generation_model: "claude-opus-5-xhigh",
+          created_at: "2026-12-07T08:38:07Z",
+          metrics: {
+            ttft_ms: 2000,
+            total_time_ms: 4000,
+            tokens_per_sec: 200,
+            input_tokens: 100,
+            cache_creation_tokens: 400,
+            cache_read_tokens: 9500,
+            output_tokens: 400,
+            context_input_tokens: 10000,
+          },
+        },
+      });
+      const insNode = db.prepare("INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message, created_at, metadata) VALUES (?, ?, ?, ?, ?, ?)");
+      insNode.run("devin-slug-1", 1, null, userMsg, 1796600000, null);
+      // Insert the exact same assistant request_id 3 times across branches
+      insNode.run("devin-slug-1", 2, 1, assistantMsg, 1796600010, null);
+      insNode.run("devin-slug-1", 3, 2, assistantMsg, 1796600010, null);
+      insNode.run("devin-slug-1", 4, 2, assistantMsg, 1796600010, null);
+      db.prepare("INSERT INTO subagent_heads VALUES (?, ?, ?, ?)").run("devin-slug-1", "sub-1", 4, 1796600020);
+      db.prepare("INSERT INTO tool_call_state VALUES (?, ?, ?, ?, ?)").run("devin-slug-1", "tc-1", "{}", "{}", "[]");
+      db.close();
+
+      const snap = readDevinSessionTelemetry({
+        agentId: "agent-devin",
+        sessionId: "devin-slug-1",
+        provider: "devin-acp",
+        model: null,
+        pricingMode: "promo",
+        dbPath,
+        sqlite,
+      });
+      assert.ok(snap);
+      assert.equal(snap.providerLabel, "Devin");
+      assert.equal(snap.requests, 1);
+      assert.equal(snap.inputTokens, 500);
+      assert.equal(snap.cacheReadTokens, 9500);
+      assert.equal(snap.outputTokens, 400);
+      assert.equal(snap.cacheHitPct, 95);
+      assert.equal(snap.avgTps, 200);
+      assert.equal(snap.subagents?.count, 1);
+      assert.equal(snap.toolCount, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads Codex rollout JSONL with OpenAI cache subtraction and dual-event deduplication", () => {
+    clearCodexCache();
+    const dir = mkdtempSync(join(tmpdir(), "agy-tel-codex-"));
+    try {
+      const file = join(dir, "rollout-2026-12-07T00-00-00-thread-xyz.jsonl");
+      writeFileSync(
+        file,
+        [
+          JSON.stringify({ timestamp: "2026-12-07T00:00:00.000Z", type: "session_meta", payload: { id: "thread-xyz", model: "gpt-5.4" } }),
+          JSON.stringify({ timestamp: "2026-12-07T00:00:01.000Z", type: "event_msg", payload: { type: "task_started" } }),
+          JSON.stringify({
+            timestamp: "2026-12-07T00:00:05.000Z",
+            type: "token_usage_record",
+            payload: {
+              response_id: "resp-1",
+              model: "gpt-5.4",
+              usage: { input_tokens: 10000, cached_input_tokens: 8000, cache_write_input_tokens: 0, output_tokens: 200, reasoning_output_tokens: 50, total_tokens: 10200 },
+            },
+          }),
+          // Duplicate response_id should be ignored
+          JSON.stringify({
+            timestamp: "2026-12-07T00:00:05.010Z",
+            type: "token_usage_record",
+            payload: {
+              response_id: "resp-1",
+              model: "gpt-5.4",
+              usage: { input_tokens: 10000, cached_input_tokens: 8000, cache_write_input_tokens: 0, output_tokens: 200, reasoning_output_tokens: 50, total_tokens: 10200 },
+            },
+          }),
+          // Corresponding token_count should provide model_context_window without doubling tokens
+          JSON.stringify({
+            timestamp: "2026-12-07T00:00:05.050Z",
+            type: "event_msg",
+            payload: {
+              type: "token_count",
+              info: {
+                model_context_window: 475000,
+                total_token_usage: { input_tokens: 10000, cached_input_tokens: 8000, output_tokens: 200, total_tokens: 10200 },
+                last_token_usage: { input_tokens: 10000, cached_input_tokens: 8000, output_tokens: 200, total_tokens: 10200 },
+              },
+            },
+          }),
+        ].join("\n"),
+      );
+
+      const snap = readCodexSessionTelemetry({
+        agentId: "agent-codex",
+        threadId: "thread-xyz",
+        model: "gpt-5.4",
+        pricingMode: "promo",
+        sessionsDirs: [dir],
+      });
+      assert.ok(snap);
+      assert.equal(snap.providerLabel, "Codex");
+      assert.equal(snap.requests, 1);
+      assert.equal(snap.inputTokens, 2000);
+      assert.equal(snap.cacheReadTokens, 8000);
+      assert.equal(snap.outputTokens, 200);
+      assert.equal(snap.totalTokens, 10200);
+      assert.equal(snap.cacheHitPct, 80);
+      assert.equal(snap.avgTps, 50);
+      assert.equal(snap.context?.maxTokens, 475000);
+      assert.equal(snap.context?.usedTokens, 10000);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads OpenCode SQLite, Claude Code JSONL dedup, and universal Paseo fallback", () => {
+    clearOpenCodeCache();
+    clearClaudeCache();
+    clearTurnTracker();
+    const { sqlite, openWritable } = createTestSqlite();
+    const dir = mkdtempSync(join(tmpdir(), "agy-tel-oc-"));
+    try {
+      // 1. OpenCode SQLite
+      const ocDbPath = join(dir, "opencode.db");
+      const ocDb = openWritable(ocDbPath);
+      ocDb.exec(`
+        CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+      `);
+      ocDb.prepare("INSERT INTO session VALUES (?, ?)").run("ses-1", null);
+      ocDb.prepare("INSERT INTO message VALUES (?, ?, ?, ?)").run("m1", "ses-1", 1000, JSON.stringify({ role: "user" }));
+      ocDb.prepare("INSERT INTO message VALUES (?, ?, ?, ?)").run(
+        "m2",
+        "ses-1",
+        2000,
+        JSON.stringify({
+          role: "assistant",
+          modelID: "claude-sonnet-4-5",
+          cost: 0.05,
+          tokens: { input: 1000, output: 200, reasoning: 50, cache: { read: 4000, write: 0 }, total: 5200 },
+          time: { created: 1796600000000, completed: 1796600004000 },
+        }),
+      );
+      ocDb.prepare("INSERT INTO part VALUES (?, ?, ?, ?, ?)").run(
+        "p1",
+        "m2",
+        "ses-1",
+        3000,
+        JSON.stringify({ type: "tool", state: { time: { start: 1796600004100, end: 1796600005100 } } }),
+      );
+      ocDb.close();
+
+      const ocSnap = readOpenCodeSessionTelemetry({
+        agentId: "agent-oc",
+        sessionId: "ses-1",
+        model: null,
+        pricingMode: "promo",
+        dbPath: ocDbPath,
+        sqlite,
+      });
+      assert.ok(ocSnap);
+      assert.equal(ocSnap.providerLabel, "OpenCode");
+      assert.equal(ocSnap.totalTokens, 5200);
+      assert.equal(ocSnap.cacheHitPct, 80);
+      assert.equal(ocSnap.avgTps, 50);
+      assert.equal(ocSnap.toolTimeMs, 1000);
+      assert.equal(ocSnap.costUsd, 0.05);
+
+      // 2. Claude Code streaming JSONL dedup
+      const claudeFile = join(dir, "claude-sess-1.jsonl");
+      writeFileSync(
+        claudeFile,
+        [
+          JSON.stringify({ type: "user", timestamp: "2026-12-07T00:00:00.000Z", message: { role: "user", content: "hi" } }),
+          JSON.stringify({ type: "assistant", timestamp: "2026-12-07T00:00:01.000Z", message: { id: "msg_1", model: "claude-sonnet-4-5", usage: { input_tokens: 500, cache_creation_input_tokens: 0, cache_read_input_tokens: 1500, output_tokens: 20 } } }),
+          JSON.stringify({ type: "assistant", timestamp: "2026-12-07T00:00:03.000Z", message: { id: "msg_1", model: "claude-sonnet-4-5", stop_reason: "end_turn", usage: { input_tokens: 500, cache_creation_input_tokens: 0, cache_read_input_tokens: 1500, output_tokens: 100 }, content: [{ type: "tool_use", id: "t1", name: "Read" }] } }),
+        ].join("\n"),
+      );
+      const claudeSnap = readClaudeSessionTelemetry({
+        agentId: "agent-claude",
+        sessionId: "claude-sess-1",
+        nativeHandle: null,
+        model: null,
+        pricingMode: "promo",
+        searchDirs: [dir],
+      });
+      assert.ok(claudeSnap);
+      assert.equal(claudeSnap.requests, 1);
+      assert.equal(claudeSnap.outputTokens, 100);
+      assert.equal(claudeSnap.toolCount, 1);
+      assert.equal(claudeSnap.cacheHitPct, 75);
+
+      // 3. Universal Paseo fallback (DB + live hook timing + lastUsage)
+      const paseoDbPath = join(dir, "paseo.db");
+      const pDb = openWritable(paseoDbPath);
+      pDb.exec(`
+        CREATE TABLE timeline_scopes (id INTEGER PRIMARY KEY, agent_id TEXT, subagent_id TEXT);
+        CREATE TABLE timeline_rows (scope_id INTEGER, seq_start INTEGER, retired_by INTEGER, item_type TEXT, turn_id TEXT, row TEXT);
+      `);
+      pDb.prepare("INSERT INTO timeline_scopes VALUES (?, ?, ?)").run(1, "agent-copilot", null);
+      pDb.prepare("INSERT INTO timeline_rows VALUES (?, ?, ?, ?, ?, ?)").run(1, 0, null, "user_message", "t1", JSON.stringify({ timestamp: "2026-12-07T00:00:00.000Z" }));
+      pDb.prepare("INSERT INTO timeline_rows VALUES (?, ?, ?, ?, ?, ?)").run(1, 1, null, "tool_call", "t1", JSON.stringify({ timestamp: "2026-12-07T00:00:02.000Z", item: { detail: { durationMs: 800 } } }));
+      pDb.close();
+
+      recordTurnStart("agent-copilot", 1000);
+      recordTurnEnd("agent-copilot", 3500, false);
+
+      const fallbackSnap = readPaseoFallbackTelemetry({
+        agentId: "agent-copilot",
+        provider: "copilot",
+        model: "gpt-4o",
+        lastUsage: { inputTokens: 2000, cachedInputTokens: 1000, outputTokens: 100, contextWindowMaxTokens: 200000, contextWindowUsedTokens: 2000 },
+        pricingMode: "promo",
+        dbPath: paseoDbPath,
+        sqlite,
+      });
+      assert.ok(fallbackSnap);
+      assert.equal(fallbackSnap.providerLabel, "Copilot");
+      assert.equal(fallbackSnap.turnCount, 1);
+      assert.equal(fallbackSnap.stepCount, 2);
+      assert.equal(fallbackSnap.toolCount, 1);
+      assert.equal(fallbackSnap.toolTimeMs, 800);
+      assert.equal(fallbackSnap.modelTimeMs, 2500);
+      assert.equal(fallbackSnap.inputTokens, 1000);
+      assert.equal(fallbackSnap.cacheReadTokens, 1000);
+      assert.equal(fallbackSnap.avgTps, 40);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("normalizes, labels, extracts, and summarizes effort levels across requests", () => {
+    assert.equal(normalizeEffort("HIGH"), "high");
+    assert.equal(normalizeEffort("hight"), "high");
+    assert.equal(normalizeEffort("Extra High"), "xhigh");
+    assert.equal(normalizeEffort("extra_high"), "xhigh");
+    assert.equal(normalizeEffort("None"), "");
+    assert.equal(normalizeEffort("default"), "");
+    assert.equal(normalizeEffort("off"), "off");
+    assert.equal(formatEffortLabel("xhigh"), "XHigh");
+    assert.equal(formatEffortLabel("None"), "未记录");
+
+    assert.equal(extractEffortFromModel("Gemini 4 Neon (High)", "gemini-4-neon"), "high");
+    assert.equal(extractEffortFromModel("Gemini 4 Hydrogen (Extra High)", ""), "xhigh");
+    assert.equal(extractEffortFromModel("Claude Opus 4.6 (Thinking)", ""), "thinking");
+    assert.equal(extractEffortFromModel("", "claude-opus-5-xhigh"), "xhigh");
+    assert.equal(extractEffortFromModel("", "claude-opus-5-max"), "max");
+    assert.equal(extractEffortFromModel("compactor", "compactor"), "");
+
+    const rows: RequestEventRow[] = [
+      makeEvent({
+        id: "e1",
+        model: "Gemini 4 Neon (High)",
+        responseModel: "gemini-4-neon-s",
+        outputTokens: 500,
+        thinkingTokens: 200,
+        tps: 160,
+        streamingMs: 3125,
+        durationMs: 4125,
+        ttftMs: 1000,
+        costUsd: 0.04,
+      }),
+      makeEvent({
+        id: "e2",
+        model: "Gemini 4 Neon (XHigh)",
+        responseModel: "gemini-4-neon",
+        outputTokens: 1000,
+        thinkingTokens: 700,
+        tps: 125,
+        streamingMs: 8000,
+        durationMs: 9500,
+        ttftMs: 1500,
+        costUsd: 0.08,
+        status: "error",
+        error: "timeout",
+      }),
+      makeEvent({
+        id: "e3",
+        model: "compactor",
+        responseModel: "compactor",
+        effort: "",
+        outputTokens: 200,
+        thinkingTokens: 0,
+        costUsd: 0.01,
+      }),
+      makeEvent({
+        id: "e-aux",
+        role: "compaction",
+        kind: "compaction",
+        model: "Gemini 4 Neon (Low)",
+        effort: "low",
+        outputTokens: 100,
+        costUsd: 0.01,
+      }),
+    ];
+
+    const summary = summarizeEfforts(rows);
+    assert.equal(summary.length, 3);
+    assert.deepEqual(
+      summary.map((s) => s.effort),
+      ["xhigh", "high", ""],
+    );
+    const highRow = summary.find((s) => s.effort === "high")!;
+    assert.equal(highRow.label, "High");
+    assert.equal(highRow.requests, 1);
+    assert.equal(highRow.sharePct, 33.3);
+    assert.equal(highRow.thinkingSharePct, 40);
+    assert.equal(highRow.costUsd, 0.04);
+
+    const xhighRow = summary.find((s) => s.effort === "xhigh")!;
+    assert.equal(xhighRow.errorCount, 1);
+    assert.equal(xhighRow.thinkingSharePct, 70);
+
+    const unrecRow = summary.find((s) => s.unrecorded)!;
+    assert.equal(unrecRow.label, "未记录");
+    assert.equal(unrecRow.thinkingSharePct, null);
+  });
+
+  it("extracts per-request effort across OMP, Codex, Devin, OpenCode, Claude, and Paseo fallback", () => {
+    clearOmpCache();
+    clearCodexCache();
+    clearDevinCache();
+    clearOpenCodeCache();
+    clearClaudeCache();
+    clearTurnTracker();
+    const { sqlite, openWritable } = createTestSqlite();
+    const dir = mkdtempSync(join(tmpdir(), "agy-tel-effort-"));
+
+    try {
+      // 1. OMP: thinking_level_change + model_change (entry.model)
+      const ompFile = join(dir, "omp-effort.jsonl");
+      writeFileSync(
+        ompFile,
+        [
+          JSON.stringify({ type: "session", id: "omp-e-1" }),
+          JSON.stringify({ type: "thinking_level_change", thinkingLevel: "high" }),
+          JSON.stringify({ type: "model_change", model: "google-ai-ultra/gemini-4-neon" }),
+          JSON.stringify({
+            type: "message",
+            timestamp: "2026-12-08T00:00:05.000Z",
+            message: { role: "assistant", usage: { input: 100, output: 200, reasoningTokens: 80, cacheRead: 400 } },
+          }),
+          JSON.stringify({ type: "thinking_level_change", thinkingLevel: "xhigh" }),
+          JSON.stringify({
+            type: "message",
+            timestamp: "2026-12-08T00:00:10.000Z",
+            message: { role: "assistant", usage: { input: 100, output: 300, reasoningTokens: 210, cacheRead: 500 } },
+          }),
+        ].join("\n"),
+      );
+      const ompSnap = readOmpSessionTelemetry({
+        agentId: "a-omp",
+        sessionId: "omp-e-1",
+        nativeHandle: ompFile,
+        provider: "omp",
+        model: null,
+        pricingMode: "promo",
+      });
+      assert.ok(ompSnap);
+      assert.equal(ompSnap.requestedModel, "google-ai-ultra/gemini-4-neon");
+      assert.equal(ompSnap.latestEffort, "xhigh");
+      assert.deepEqual(
+        ompSnap.byEffort.map((e) => e.effort),
+        ["xhigh", "high"],
+      );
+
+      // 2. Codex: turn_context.effort and collaboration_mode.settings.reasoning_effort
+      const codexFile = join(dir, "rollout-thread-eff.jsonl");
+      writeFileSync(
+        codexFile,
+        [
+          JSON.stringify({
+            timestamp: "2026-12-08T00:00:00.000Z",
+            type: "turn_context",
+            payload: { model: "gpt-5.4", effort: "high" },
+          }),
+          JSON.stringify({
+            timestamp: "2026-12-08T00:00:02.000Z",
+            type: "token_usage_record",
+            payload: {
+              response_id: "c1",
+              model: "gpt-5.4",
+              usage: { input_tokens: 1000, cached_input_tokens: 500, output_tokens: 100, reasoning_output_tokens: 30, total_tokens: 1100 },
+            },
+          }),
+          JSON.stringify({
+            timestamp: "2026-12-08T00:00:03.000Z",
+            type: "turn_context",
+            payload: { model: "gpt-5.4", collaboration_mode: { settings: { reasoning_effort: "xhigh" } } },
+          }),
+          JSON.stringify({
+            timestamp: "2026-12-08T00:00:05.000Z",
+            type: "token_usage_record",
+            payload: {
+              response_id: "c2",
+              model: "gpt-5.4",
+              usage: { input_tokens: 1200, cached_input_tokens: 600, output_tokens: 200, reasoning_output_tokens: 120, total_tokens: 1400 },
+            },
+          }),
+        ].join("\n"),
+      );
+      const codexSnap = readCodexSessionTelemetry({
+        agentId: "a-codex",
+        threadId: "thread-eff",
+        model: "gpt-5.4",
+        pricingMode: "promo",
+        sessionsDirs: [dir],
+      });
+      assert.ok(codexSnap);
+      assert.equal(codexSnap.latestEffort, "xhigh");
+      assert.deepEqual(
+        codexSnap.byEffort.map((e) => e.effort),
+        ["xhigh", "high"],
+      );
+
+      // 3. Devin: generation_model suffixes & compactor staying unrecorded even with fallback effort
+      const devinDbPath = join(dir, "devin.db");
+      const dDb = openWritable(devinDbPath);
+      dDb.exec(`
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, working_directory TEXT, backend_type TEXT, model TEXT, agent_mode TEXT, created_at INTEGER, last_activity_at INTEGER, metadata TEXT);
+        CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, node_id INTEGER, parent_node_id INTEGER, chat_message TEXT, created_at INTEGER, metadata TEXT);
+        CREATE TABLE subagent_heads (session_id TEXT, agent_id TEXT, chain_node_id INTEGER, updated_at INTEGER);
+        CREATE TABLE tool_call_state (session_id TEXT, tool_call_id TEXT, tool_call_json TEXT, tool_call_update_json TEXT, source_node_ids TEXT);
+      `);
+      dDb.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+        "devin-e-1",
+        "/tmp",
+        "acp",
+        "fusion-claude-opus-5-max-sidekick-swe-2-1-medium",
+        "bypass",
+        1796600000,
+        1796600100,
+        "{}",
+      );
+      const ins = dDb.prepare("INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message, created_at, metadata) VALUES (?, ?, ?, ?, ?, ?)");
+      ins.run(
+        "devin-e-1",
+        1,
+        null,
+        JSON.stringify({ message_id: "m1", role: "assistant", metadata: { request_id: "r1", generation_model: "claude-opus-5-xhigh", metrics: { input_tokens: 100, output_tokens: 50 } } }),
+        1796600010,
+        null,
+      );
+      ins.run(
+        "devin-e-1",
+        2,
+        1,
+        JSON.stringify({ message_id: "m2", role: "assistant", metadata: { request_id: "r2", generation_model: "swe-2-1-medium", metrics: { input_tokens: 80, output_tokens: 40 } } }),
+        1796600020,
+        null,
+      );
+      ins.run(
+        "devin-e-1",
+        3,
+        2,
+        JSON.stringify({ message_id: "m3", role: "assistant", metadata: { request_id: "r3", generation_model: "compactor", metrics: { input_tokens: 50, output_tokens: 20 } } }),
+        1796600030,
+        null,
+      );
+      dDb.close();
+      const devinSnap = readDevinSessionTelemetry({
+        agentId: "a-devin",
+        sessionId: "devin-e-1",
+        provider: "devin",
+        model: null,
+        effort: "high",
+        pricingMode: "promo",
+        dbPath: devinDbPath,
+        sqlite,
+      });
+      assert.ok(devinSnap);
+      assert.equal(devinSnap.latestEffort, "medium");
+      assert.equal(devinSnap.byEffort.find((e) => e.unrecorded)?.requests, 1);
+      assert.equal(devinSnap.byEffort.find((e) => e.effort === "xhigh")?.requests, 1);
+      assert.equal(devinSnap.byEffort.find((e) => e.effort === "medium")?.requests, 1);
+
+      // 4. OpenCode: variant normalization (hight -> high, off) and user fallback
+      const ocDbPath = join(dir, "opencode-eff.db");
+      const oDb = openWritable(ocDbPath);
+      oDb.exec(`
+        CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+      `);
+      oDb.prepare("INSERT INTO session VALUES (?, ?)").run("oc-e-1", null);
+      oDb.prepare("INSERT INTO message VALUES (?, ?, ?, ?)").run("u1", "oc-e-1", 1000, JSON.stringify({ role: "user", variant: "max" }));
+      oDb.prepare("INSERT INTO message VALUES (?, ?, ?, ?)").run(
+        "a1",
+        "oc-e-1",
+        2000,
+        JSON.stringify({ role: "assistant", modelID: "claude-sonnet-4-5", tokens: { input: 100, output: 50 } }),
+      );
+      oDb.prepare("INSERT INTO message VALUES (?, ?, ?, ?)").run(
+        "a2",
+        "oc-e-1",
+        3000,
+        JSON.stringify({ role: "assistant", modelID: "claude-sonnet-4-5", variant: "hight", tokens: { input: 100, output: 60 } }),
+      );
+      oDb.close();
+      const ocSnap = readOpenCodeSessionTelemetry({
+        agentId: "a-oc",
+        sessionId: "oc-e-1",
+        model: null,
+        pricingMode: "promo",
+        dbPath: ocDbPath,
+        sqlite,
+      });
+      assert.ok(ocSnap);
+      assert.equal(ocSnap.latestEffort, "high");
+      assert.deepEqual(
+        ocSnap.byEffort.map((e) => e.effort),
+        ["max", "high"],
+      );
+
+      // 5. Claude & Paseo fallback using thinkingOptionId fallback
+      const claudeFile = join(dir, "claude-e-1.jsonl");
+      writeFileSync(
+        claudeFile,
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-12-08T00:00:01.000Z",
+          message: { id: "cm1", model: "claude-sonnet-4-5", usage: { input_tokens: 100, output_tokens: 50 } },
+        }),
+      );
+      const claudeSnap = readClaudeSessionTelemetry({
+        agentId: "a-cl",
+        sessionId: "claude-e-1",
+        nativeHandle: null,
+        model: null,
+        effort: "extra high",
+        pricingMode: "promo",
+        searchDirs: [dir],
+      });
+      assert.ok(claudeSnap);
+      assert.equal(claudeSnap.latestEffort, "xhigh");
+      assert.equal(claudeSnap.byEffort[0]?.effort, "xhigh");
+
+      const pDbPath = join(dir, "paseo-eff.db");
+      const pDb = openWritable(pDbPath);
+      pDb.exec(`
+        CREATE TABLE timeline_scopes (id INTEGER PRIMARY KEY, agent_id TEXT, subagent_id TEXT);
+        CREATE TABLE timeline_rows (scope_id INTEGER, seq_start INTEGER, retired_by INTEGER, item_type TEXT, turn_id TEXT, row TEXT);
+      `);
+      pDb.close();
+      const fbSnap = readPaseoFallbackTelemetry({
+        agentId: "a-fb",
+        provider: "copilot",
+        model: "gpt-4o",
+        effort: "medium",
+        lastUsage: { inputTokens: 200, outputTokens: 50 },
+        pricingMode: "promo",
+        dbPath: pDbPath,
+        sqlite,
+      });
+      assert.ok(fbSnap);
+      assert.equal(fbSnap.latestEffort, "medium");
+      assert.equal(fbSnap.byEffort[0]?.effort, "medium");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("extracts effort from KNOWN_MODEL_ENUMS(1320), plannerConfig.28 fallback, and keeps Orchestrator unrecorded with thinking share", () => {
+    const label1320 = KNOWN_MODEL_ENUMS.get(1320);
+    assert.equal(label1320, "Gemini 3.8 Flash (Low)");
+    assert.equal(extractEffortFromModel(label1320, ""), "low");
+
+    const usageHigh = Buffer.concat([
+      encodeFieldVarint(2, 500),
+      encodeFieldVarint(3, 200),
+      encodeFieldVarint(5, 1000),
+      encodeFieldVarint(9, 80),
+      encodeFieldVarint(10, 120),
+    ]);
+    const chatNoLabel = Buffer.concat([
+      encodeFieldVarint(3, 1318),
+      encodeFieldBytes(4, usageHigh),
+      encodeFieldBytes(19, "gemini-3.8-flash-n"),
+    ]);
+    const plannerHigh = encodeFieldBytes(28, "gemini-3.8-flash-high");
+    const genHighBytes = Buffer.concat([
+      encodeFieldBytes(1, chatNoLabel),
+      encodeFieldBytes(2, encodeVarint(1)),
+      encodeFieldBytes(3, plannerHigh),
+      encodeFieldBytes(4, "exec-1318"),
+    ]);
+
+    const decoded = decodeGeneration(0, genHighBytes);
+    assert.equal(decoded.configModelId, "gemini-3.8-flash-high");
+    assert.equal(decoded.responseModel, "gemini-3.8-flash-n");
+
+    const chatOrch = Buffer.concat([
+      encodeFieldVarint(3, 1537),
+      encodeFieldBytes(4, usageHigh),
+      encodeFieldBytes(19, "gemini-pro-orchestrator-neon"),
+      encodeFieldBytes(21, "Orchestrator (Neon)"),
+    ]);
+    const genOrchBytes = Buffer.concat([
+      encodeFieldBytes(1, chatOrch),
+      encodeFieldBytes(2, encodeVarint(2)),
+      encodeFieldBytes(3, encodeFieldBytes(28, "gemini-pro-orchestrator-neon")),
+      encodeFieldBytes(4, "exec-1537"),
+    ]);
+
+    const chatWorker = Buffer.concat([
+      encodeFieldVarint(3, 1669),
+      encodeFieldBytes(
+        4,
+        Buffer.concat([
+          encodeFieldVarint(2, 400),
+          encodeFieldVarint(3, 300),
+          encodeFieldVarint(5, 800),
+          encodeFieldVarint(9, 120),
+          encodeFieldVarint(10, 180),
+        ]),
+      ),
+      encodeFieldBytes(19, "gemini-flash-worker-agy"),
+      encodeFieldBytes(21, "Gemini 4 Hydrogen (Orchestrator)"),
+    ]);
+    const genWorkerBytes = Buffer.concat([
+      encodeFieldBytes(1, chatWorker),
+      encodeFieldBytes(2, encodeVarint(3)),
+      encodeFieldBytes(3, encodeFieldBytes(28, "gemini-flash-worker-agy")),
+      encodeFieldBytes(4, "exec-1669"),
+    ]);
+
+    const { openWritable } = createTestSqlite();
+    const dir = mkdtempSync(join(tmpdir(), "agy-tel-orch-effort-"));
+    try {
+      const dbPath = join(dir, "orch-effort.db");
+      const db = openWritable(dbPath);
+      db.exec(`
+        CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);
+        CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);
+      `);
+      const insGen = db.prepare("INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)");
+      insGen.run(0, genHighBytes, genHighBytes.length);
+      insGen.run(1, genOrchBytes, genOrchBytes.length);
+      insGen.run(2, genWorkerBytes, genWorkerBytes.length);
+
+      const parsed = parseOpenConversationDatabase(db, "orch-conv-1", "cli", dbPath, Date.now());
+      db.close();
+
+      assert.equal(parsed.baseEvents.length, 3);
+      assert.equal(parsed.baseEvents[0]?.effort, "high");
+      assert.equal(parsed.baseEvents[1]?.effort, "");
+      assert.equal(parsed.baseEvents[2]?.effort, "");
+
+      const orchSummary = summarizeEfforts(parsed.baseEvents.slice(1));
+      assert.equal(orchSummary.length, 1);
+      assert.equal(orchSummary[0]?.unrecorded, true);
+      assert.equal(orchSummary[0]?.requests, 2);
+      assert.equal(orchSummary[0]?.thinkingTokens, 200);
+      assert.equal(orchSummary[0]?.thinkingSharePct, 40);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
