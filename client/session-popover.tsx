@@ -539,23 +539,33 @@ function SessionStatsBody({
 
             {/* Footer readout for hovered / latest sample */}
             {activePoint ? (
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6, paddingTop: 2 }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
-                  <Text style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
-                    输出 {formatTokens(activePoint.outputTokens, tokenUnit)}
+              <View
+                style={{
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  columnGap: 8,
+                  rowGap: 4,
+                  paddingTop: 2,
+                }}
+              >
+                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 8, rowGap: 2, flexShrink: 1 }}>
+                  <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
+                    {`输出 ${formatTokens(activePoint.outputTokens, tokenUnit)}`}
                   </Text>
                   {activePoint.ttftMs != null ? (
-                    <Text style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
-                      TTFT {formatDurationZh(activePoint.ttftMs)}
+                    <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
+                      {`TTFT ${formatDurationZh(activePoint.ttftMs)}`}
                     </Text>
                   ) : null}
                   {selectedPointIdx != null && activePoint.tps != null ? (
-                    <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foreground, ...TABULAR_NUMS }}>
-                      {activePoint.tps.toFixed(1)} tok/s
+                    <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "600", color: colors.foreground, ...TABULAR_NUMS }}>
+                      {`${activePoint.tps.toFixed(1)} tok/s`}
                     </Text>
                   ) : null}
                 </View>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0, marginLeft: "auto" }}>
                   {activePoint.retries > 0 ? (
                     <View
                       style={{
@@ -943,7 +953,7 @@ export function createSessionStatsComposerItem(client: PluginClientContext) {
         popoverKey={popoverKey}
         theme={theme}
         layout={layout}
-        preferredWidth={316}
+        preferredWidth={336}
         contentPadding={14}
         contentGap={6}
         title={snap.providerLabel && snap.providerLabel !== "AGY" ? `会话统计 · ${snap.providerLabel}` : "会话统计"}
