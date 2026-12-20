@@ -1,8 +1,10 @@
 import type { PluginButtonContentProps, PluginClientContext } from "@getpaseo/plugin/client";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
-import { useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
+import { ACCOUNTS_SCREEN_CONVERSATION_PARAM } from "../shared/console/contracts";
 import type { ContextBreakdown } from "../shared/contracts";
+import { classifyCacheStatus, formatDurationCompact } from "./console/bottom/speedLogic";
 import {
   formatCount,
   formatCurrency,
@@ -127,6 +129,13 @@ export function createSessionStatsPopover(client: PluginClientContext) {
 
     const [selectedPointIdx, setSelectedPointIdx] = useState<number | null>(null);
     const [showMore, setShowMore] = useState(false);
+    const [now, setNow] = useState(Date.now);
+
+    useEffect(() => {
+      setNow(Date.now());
+      const timer = setInterval(() => setNow(Date.now()), 10_000);
+      return () => clearInterval(timer);
+    }, []);
 
     const cardWidth = layout.compact ? undefined : 324;
 
@@ -203,6 +212,28 @@ export function createSessionStatsPopover(client: PluginClientContext) {
       snap.avgTtftMs != null ||
       isFull;
 
+    const lastPointTimestampMs = (() => {
+      for (let i = series.length - 1; i >= 0; i -= 1) {
+        const ts = series[i]?.timestampMs;
+        if (typeof ts === "number" && ts > 0) return ts;
+      }
+      return null;
+    })();
+    const cacheStatus =
+      isFull && lastPointTimestampMs !== null ? classifyCacheStatus(lastPointTimestampMs, now) : null;
+    const cacheStatusColor =
+      cacheStatus?.tone === "success"
+        ? colors.statusSuccess
+        : cacheStatus?.tone === "warning"
+          ? colors.statusWarning
+          : colors.foregroundMuted;
+    const cacheStatusLabel =
+      cacheStatus?.tier === "warm"
+        ? "热缓存"
+        : cacheStatus?.tier === "cooling"
+          ? "冷却中"
+          : "可能已过期";
+
     return (
       <ScrollView
         style={{ width: cardWidth, maxHeight: layout.compact ? 480 : 560 }}
@@ -228,23 +259,47 @@ export function createSessionStatsPopover(client: PluginClientContext) {
             ) : null}
           </View>
           {snap.supportsDashboard ? (
-            <Pressable
-              onPress={() => {
-                close();
-                client.openScreen({
-                  screenId: "dashboard",
-                  params: { tab: "telemetry", conversationId: snap.conversationId },
-                });
-              }}
-              style={{
-                paddingHorizontal: 8,
-                paddingVertical: 3,
-                borderRadius: 6,
-                backgroundColor: withAlpha(colors.accent, 0.14),
-              }}
-            >
-              <Text style={{ fontSize: 11, fontWeight: "600", color: colors.accent }}>看板 ↗</Text>
-            </Pressable>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              {snap.conversationId ? (
+                <Pressable
+                  onPress={() => {
+                    close();
+                    client.openScreen({
+                      screenId: "dashboard",
+                      params: {
+                        tab: "accounts",
+                        [ACCOUNTS_SCREEN_CONVERSATION_PARAM]: snap.conversationId,
+                      },
+                    });
+                  }}
+                  style={{
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 6,
+                    backgroundColor: withAlpha(colors.foregroundMuted, 0.14),
+                  }}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foreground }}>账单</Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                onPress={() => {
+                  close();
+                  client.openScreen({
+                    screenId: "dashboard",
+                    params: { tab: "telemetry", conversationId: snap.conversationId },
+                  });
+                }}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                  borderRadius: 6,
+                  backgroundColor: withAlpha(colors.accent, 0.14),
+                }}
+              >
+                <Text style={{ fontSize: 11, fontWeight: "600", color: colors.accent }}>深度统计 ↗</Text>
+              </Pressable>
+            </View>
           ) : null}
         </View>
 
@@ -371,6 +426,26 @@ export function createSessionStatsPopover(client: PluginClientContext) {
             muted={colors.foregroundMuted}
             foreground={colors.foreground}
           />
+        ) : null}
+        {cacheStatus ? (
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingVertical: 3 }}>
+            <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>缓存状态</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Text style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
+                {formatDurationCompact(cacheStatus.ageSeconds, "zh-CN")} 前
+              </Text>
+              <View
+                style={{
+                  paddingHorizontal: 6,
+                  paddingVertical: 1.5,
+                  borderRadius: 5,
+                  backgroundColor: withAlpha(cacheStatusColor, 0.16),
+                }}
+              >
+                <Text style={{ fontSize: 11, fontWeight: "600", color: cacheStatusColor }}>{cacheStatusLabel}</Text>
+              </View>
+            </View>
+          </View>
         ) : null}
         {hasSpeed || isFull ? (
           <>

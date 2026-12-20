@@ -84,7 +84,7 @@ interface TabDef {
 }
 
 const TABS: readonly TabDef[] = [
-  { id: "accounts", label: "账号与账单", compactLabel: "账号", icon: "Users" },
+  { id: "accounts", label: "账号与用量", compactLabel: "账号", icon: "Users" },
   { id: "telemetry", label: "深度统计", compactLabel: "统计", icon: "BarChart3" },
   { id: "logs", label: "请求日志", compactLabel: "日志", icon: "ScrollText" },
   { id: "settings", label: "设置", compactLabel: "设置", icon: "SlidersHorizontal" },

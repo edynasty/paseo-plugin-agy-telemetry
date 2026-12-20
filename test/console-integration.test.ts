@@ -234,7 +234,7 @@ describe("antigravity-console integration", () => {
     assert.deepEqual([...(seen.get("addSidebarHeaderItem") ?? [])].sort(), ["agy-telemetry-nav"]);
     assert.deepEqual([...(seen.get("addSidebarFooterItem") ?? [])].sort(), ["accounts"]);
     assert.deepEqual([...(seen.get("addSlashCommand") ?? [])].sort(), ["telemetry"]);
-    assert.deepEqual([...(seen.get("addComposerItem") ?? [])].sort(), ["account", "context", "speed"]);
+    assert.deepEqual([...(seen.get("addComposerItem") ?? [])].sort(), ["account", "context"]);
     assert.deepEqual([...(seen.get("addAgentPanel") ?? [])].sort(), ["ARTIFACTS_PANEL_ID", "SUBAGENT_PANEL_ID"]);
   });
 

@@ -1,6 +1,6 @@
 import type {
   PluginClientContext,
-  PluginScreenProps,
+  PluginScreenParams,
   PluginSidebarItemProps,
   PluginSurfaceProps,
 } from "@getpaseo/plugin/client";
@@ -14,7 +14,6 @@ import { ContextBreakdownPopover, createSessionStatsPopover } from "./client/ses
 import { telemetryStore } from "./client/store";
 import { UNIFIED_SCREEN_ID, UNIFIED_SETTINGS_ID, UNIFIED_TAB_PARAM } from "./client/unified-navigation";
 import { UnifiedConsoleScreen } from "./client/unified-screen";
-import { UnifiedSettingsScreen } from "./client/unified-settings";
 
 const sidebarLogo = { svg: antigravityBrandMark };
 const settingsLogo = { svg: antigravityLogoSvg("settings") };
@@ -39,19 +38,11 @@ export default function contribute(client: PluginClientContext) {
 
   const consoleTitle = messages.message("title");
 
-  function Screen(props: PluginScreenProps) {
+  function Screen(props: PluginSurfaceProps & { params?: PluginScreenParams }) {
     consoleReg.observation.useNotifications();
     return (
       <AccountsClientContext.Provider value={client}>
         <UnifiedConsoleScreen {...props} observation={consoleReg.observation} />
-      </AccountsClientContext.Provider>
-    );
-  }
-
-  function Settings(props: PluginSurfaceProps) {
-    return (
-      <AccountsClientContext.Provider value={client}>
-        <UnifiedSettingsScreen {...props} />
       </AccountsClientContext.Provider>
     );
   }
@@ -77,7 +68,7 @@ export default function contribute(client: PluginClientContext) {
       id: UNIFIED_SETTINGS_ID,
       title: consoleTitle,
       icon: settingsLogo,
-      Component: Settings,
+      Component: Screen,
     }),
   );
 

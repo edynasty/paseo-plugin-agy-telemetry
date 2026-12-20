@@ -33,7 +33,6 @@ import { resolveConsoleTheme, type ConsoleVisualTheme } from "./console/consoleT
 import { ConfirmHideSystem, RoutingPreviewDialog, WorkspaceDefaultsDialog } from "./console/dialogs";
 import { displayLabel } from "./console/labels";
 import { errorMessage, messages } from "./console/messages";
-import { OrchestratorRows } from "./console/orchestrator";
 import { font, mono, space, type Colors } from "./console/theme";
 import {
   Button,
@@ -311,7 +310,6 @@ export function UnifiedSettingsContent({
                 onPress={onOpenRoutingPreview}
               />
             </ConsoleSettingsRow>
-            <OrchestratorRows visual={visual} modalColors={modalColors} accounts={data.accounts} />
           </ConsoleSettingsCard>
           {defaultUnavailable && fallback ? (
             <Callout
@@ -540,18 +538,6 @@ export function UnifiedSettingsContent({
                   label={t("settings.showNativeContext")}
                   value={!data.hiddenUi.nativeContext}
                   onValueChange={(shown) => updateHiddenUi({ nativeContext: !shown })}
-                />
-              </ConsoleSettingsRow>
-              <ConsoleSettingsRow
-                visual={visual}
-                label={t("settings.showSpeedItem")}
-                hint={t("settings.showSpeedItemHint")}
-              >
-                <ConsoleSwitch
-                  visual={visual}
-                  label={t("settings.showSpeedItem")}
-                  value={!data.hiddenUi.speed}
-                  onValueChange={(shown) => updateHiddenUi({ speed: !shown })}
                 />
               </ConsoleSettingsRow>
               <ConsoleSettingsRow

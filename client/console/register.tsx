@@ -26,7 +26,6 @@ import { observeAgents, type AgentObservation } from "./agents";
 import { ARTIFACTS_PANEL_ID, artifactsAttachmentSource, createArtifactsView } from "./artifacts";
 import { AgentContextItem } from "./bottom/ContextItem";
 import { ObservationContext } from "./bottom/ObservationContext";
-import { AgentSpeedItem } from "./bottom/SpeedItem";
 import { ComposerAccount } from "./composer";
 import { errorMessage, messages } from "./messages";
 import { AskQuestionRow } from "./questions";
@@ -72,15 +71,6 @@ export function registerAntigravityConsoleClient(client: PluginClientContext): R
       <AccountsClientContext.Provider value={client}>
         <ObservationContext.Provider value={observation}>
           <AgentContextItem {...props} />
-        </ObservationContext.Provider>
-      </AccountsClientContext.Provider>
-    );
-  }
-  function SpeedComposerItem(props: PluginComposerItemProps) {
-    return (
-      <AccountsClientContext.Provider value={client}>
-        <ObservationContext.Provider value={observation}>
-          <AgentSpeedItem {...props} />
         </ObservationContext.Provider>
       </AccountsClientContext.Provider>
     );
@@ -172,7 +162,6 @@ export function registerAntigravityConsoleClient(client: PluginClientContext): R
     }),
     client.addComposerItem({ id: "account", Component: AccountComposerItem }),
     client.addComposerItem({ id: "context", Component: ContextComposerItem }),
-    client.addComposerItem({ id: "speed", Component: SpeedComposerItem }),
     client.addAttachmentSource(artifactsAttachmentSource),
     client.addTimelineRenderer({ kind: FALLBACK_TIMELINE_KIND, version: 1, schema: fallbackEventSchema, Component: FallbackNote }),
     client.addTimelineRenderer({ kind: SUBAGENT_TIMELINE_KIND, version: 1, schema: subagentCardSchema, Component: subagents.SubagentCardRow }),

@@ -183,9 +183,13 @@ function isWindowDisabled(group: QuotaGroup | null, window: string): boolean {
 
 function accountHasPace(account: AccountSummary, now: number): boolean {
   if (account.status !== "signed-in") return false;
-  const group = groupForPool(account.quota, "gemini");
-  return [bucketForWindow(group, "5h"), bucketForWindow(group, "weekly")].some(
-    (bucket) => quotaPace(bucket, now) !== null,
+  const gemini = groupForPool(account.quota, "gemini");
+  const claude = groupForPool(account.quota, "third-party");
+  const groups = [gemini, claude && claude !== gemini ? claude : null].filter((g): g is QuotaGroup => Boolean(g));
+  return groups.some((group) =>
+    [bucketForWindow(group, "5h"), bucketForWindow(group, "weekly")].some(
+      (bucket) => quotaPace(bucket, now) !== null,
+    ),
   );
 }
 
@@ -223,14 +227,23 @@ function PopoverAccountRow({
   const name = displayLabel(account.label, t, account.kind);
   const planTag = shortPlan(account.plan, name);
   const group = groupForPool(account.quota, "gemini");
+  const claudeRaw = groupForPool(account.quota, "third-party");
+  const claudeGroup = claudeRaw && claudeRaw !== group ? claudeRaw : null;
   const fiveHour = bucketForWindow(group, "5h");
   const weekly = bucketForWindow(group, "weekly");
+  const claudeFiveHour = bucketForWindow(claudeGroup, "5h");
+  const claudeWeekly = bucketForWindow(claudeGroup, "weekly");
+  const claudeFallback =
+    !claudeFiveHour && !claudeWeekly
+      ? (claudeGroup?.buckets.find((b) => !b.disabled && b.remainingFraction !== null) ?? null)
+      : null;
+  const hasClaudeMeters = Boolean(claudeGroup && (claudeFiveHour || claudeWeekly || claudeFallback));
   const activeCooldowns = account.cooldowns.filter((entry) => Date.parse(entry.until) > now);
-  const geminiCooling = activeCooldowns.some((entry) => entry.pool === "all" || entry.pool === "gemini");
+  const anyCooling = activeCooldowns.length > 0;
   const signedIn = account.status === "signed-in";
   const highlighted = !singleAccount && (isSelectedDefault || isResolvedAuto);
   const subLabel = [planTag, account.note].filter(Boolean).join(" · ");
-  // Only the two meters this row draws can carry a pace line.
+  // Only the meters this row draws can carry a pace line.
   const hasPace = accountHasPace(account, now);
 
   return (
@@ -254,7 +267,7 @@ function PopoverAccountRow({
             backgroundColor: !account.usable
               ? colors.statusWarning
               : signedIn
-                ? geminiCooling
+                ? anyCooling
                   ? colors.statusWarning
                   : colors.statusSuccess
                 : colors.foregroundMuted,
@@ -313,10 +326,42 @@ function PopoverAccountRow({
         ) : null}
       </View>
 
-      {signedIn && group ? (
-        <View style={{ flexDirection: "row", gap: space.md }}>
-          <PopoverMeter colors={colors} label="5H" bucket={fiveHour} now={now} locale={locale} />
-          <PopoverMeter colors={colors} label="7D" bucket={weekly} now={now} locale={locale} />
+      {signedIn && (group || hasClaudeMeters) ? (
+        <View style={{ gap: space.xs + 2 }}>
+          {group ? (
+            <View style={{ gap: 3 }}>
+              {hasClaudeMeters ? (
+                <Text style={{ fontSize: 10, fontWeight: "600", color: colors.foregroundMuted }}>Gemini</Text>
+              ) : null}
+              <View style={{ flexDirection: "row", gap: space.md }}>
+                <PopoverMeter colors={colors} label="5H" bucket={fiveHour} now={now} locale={locale} />
+                <PopoverMeter colors={colors} label="7D" bucket={weekly} now={now} locale={locale} />
+              </View>
+            </View>
+          ) : null}
+          {hasClaudeMeters ? (
+            <View style={{ gap: 3 }}>
+              <Text style={{ fontSize: 10, fontWeight: "600", color: colors.foregroundMuted }}>
+                {t("cooldownPool.third-party")}
+              </Text>
+              {claudeFiveHour || claudeWeekly ? (
+                <View style={{ flexDirection: "row", gap: space.md }}>
+                  <PopoverMeter colors={colors} label="5H" bucket={claudeFiveHour} now={now} locale={locale} />
+                  <PopoverMeter colors={colors} label="7D" bucket={claudeWeekly} now={now} locale={locale} />
+                </View>
+              ) : claudeFallback ? (
+                <View style={{ flexDirection: "row", gap: space.md }}>
+                  <PopoverMeter
+                    colors={colors}
+                    label={claudeFallback.window.trim().toUpperCase() || "QUOTA"}
+                    bucket={claudeFallback}
+                    now={now}
+                    locale={locale}
+                  />
+                </View>
+              ) : null}
+            </View>
+          ) : null}
         </View>
       ) : (
         <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
@@ -650,12 +695,30 @@ export function QuotaSidebarItem({ theme, layout, currentScreen, openScreen, ope
     ? data.accounts.find((entry) => entry.id === data.resolvedDefaultAccountId)
     : undefined;
   const group = account?.quota ? groupForPool(account.quota, "gemini") : null;
+  const claudeRaw = account?.quota ? groupForPool(account.quota, "third-party") : null;
+  const claudeGroup = claudeRaw && claudeRaw !== group ? claudeRaw : null;
   const fiveHour = bucketForWindow(group, "5h");
   const weekly = bucketForWindow(group, "weekly");
   const fiveHourDisabled = isWindowDisabled(group, "5h");
   const weeklyDisabled = isWindowDisabled(group, "weekly");
   const hideFiveHour = fiveHourDisabled && !fiveHour && Boolean(weekly || !weeklyDisabled);
   const hideWeekly = weeklyDisabled && !weekly && Boolean(fiveHour);
+  const claudeFiveHour = bucketForWindow(claudeGroup, "5h");
+  const claudeWeekly = bucketForWindow(claudeGroup, "weekly");
+  const claudeFallback =
+    !claudeFiveHour && !claudeWeekly
+      ? (claudeGroup?.buckets.find((b) => !b.disabled && b.remainingFraction !== null) ?? null)
+      : null;
+  const claudeFiveHourDisabled = isWindowDisabled(claudeGroup, "5h");
+  const claudeWeeklyDisabled = isWindowDisabled(claudeGroup, "weekly");
+  const showClaudeRow = Boolean(
+    claudeGroup &&
+      ((claudeFiveHour && !claudeFiveHourDisabled) ||
+        (claudeWeekly && !claudeWeeklyDisabled) ||
+        claudeFallback),
+  );
+  const hideClaudeFiveHour = claudeFiveHourDisabled && !claudeFiveHour && Boolean(claudeWeekly || !claudeWeeklyDisabled);
+  const hideClaudeWeekly = claudeWeeklyDisabled && !claudeWeekly && Boolean(claudeFiveHour);
   const accountUnhealthy = Boolean(account && (!account.usable || account.status === "signed-out"));
   const active = currentScreen?.screenId === UNIFIED_SCREEN_ID;
   const describe = (bucket: QuotaBucket | null, disabled: boolean) =>
@@ -683,9 +746,7 @@ export function QuotaSidebarItem({ theme, layout, currentScreen, openScreen, ope
         style={(state) => ({
           width: "100%",
           minHeight: 28,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 10,
+          gap: 4,
           paddingVertical: 4,
           paddingHorizontal: 8,
           borderRadius: 8,
@@ -696,13 +757,48 @@ export function QuotaSidebarItem({ theme, layout, currentScreen, openScreen, ope
               : "transparent",
         })}
       >
-        {accountUnhealthy ? (
-          <Icon name="AlertTriangle" size={ICON_SIZE} color={colors.statusWarning} />
-        ) : (
-          <Icon icon={SIDEBAR_LOGO} size={ICON_SIZE} color={colors.foregroundMuted} />
-        )}
-        {!hideFiveHour ? <Meter colors={colors} label="5H" bucket={fiveHour} now={now} locale={locale} /> : null}
-        {!hideWeekly ? <Meter colors={colors} label="7D" bucket={weekly} now={now} locale={locale} /> : null}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+          {accountUnhealthy ? (
+            <Icon name="AlertTriangle" size={ICON_SIZE} color={colors.statusWarning} />
+          ) : (
+            <Icon icon={SIDEBAR_LOGO} size={ICON_SIZE} color={colors.foregroundMuted} />
+          )}
+          {!hideFiveHour ? <Meter colors={colors} label="5H" bucket={fiveHour} now={now} locale={locale} /> : null}
+          {!hideWeekly ? <Meter colors={colors} label="7D" bucket={weekly} now={now} locale={locale} /> : null}
+        </View>
+        {showClaudeRow ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+            <Text
+              style={{
+                width: ICON_SIZE,
+                textAlign: "center",
+                fontSize: 10,
+                fontWeight: "700",
+                color: colors.foregroundMuted,
+              }}
+            >
+              C
+            </Text>
+            {claudeFiveHour || claudeWeekly ? (
+              <>
+                {!hideClaudeFiveHour ? (
+                  <Meter colors={colors} label="5H" bucket={claudeFiveHour} now={now} locale={locale} />
+                ) : null}
+                {!hideClaudeWeekly ? (
+                  <Meter colors={colors} label="7D" bucket={claudeWeekly} now={now} locale={locale} />
+                ) : null}
+              </>
+            ) : claudeFallback ? (
+              <Meter
+                colors={colors}
+                label={claudeFallback.window.trim().toUpperCase() || "Q"}
+                bucket={claudeFallback}
+                now={now}
+                locale={locale}
+              />
+            ) : null}
+          </View>
+        ) : null}
       </Pressable>
       {layout.compact ? (
         <Modal
