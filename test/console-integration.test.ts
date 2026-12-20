@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -157,6 +157,7 @@ describe("antigravity-console integration", () => {
       assert.deepEqual(duplicateRpcs, []);
       assert.equal(settingsRegistered, 1);
       assert.equal(usageSources, 1);
+      assert.equal(existsSync(resolve("assets/antigravity-mark.svg")), true);
       assert.ok(rpcNames.has("agy-telemetry.session-batch"));
       assert.ok(rpcNames.has("agy-telemetry.dashboard-summary"));
       assert.ok(rpcNames.has("accounts.list"));
