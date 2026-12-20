@@ -1,15 +1,18 @@
-# Paseo Session Stats
+Inspect real-time token throughput, time-to-first-token (TTFT), cache hit rate sparklines, thinking effort breakdown, and estimated API cost for every Paseo agent session.
 
-Real-time token speed, TTFT, cache hit rate sparkline, thinking effort breakdown, and estimated API cost popover for every Paseo agent session.
+## How it works
 
-## Supported Providers
+The plugin adds a compact speed pill to the chat composer (or workspace header) that opens an anchored **Session Stats** popover showing turns, steps, active model, thinking effort, token totals, cache status, average/peak/latest throughput, and a recent throughput-and-cache sparkline chart.
 
-- **Antigravity (AGY)**: full read-only SQLite + transcript telemetry (streaming TPS, TTFT, cache status, thinking effort, routing detection, subagent rollup)
-- **Devin / `devin-acp`**, **Claude Code**, **Codex**, **OMP / Pi**, **OpenCode**, and generic Paseo providers
+- **Supported providers:** Full read-only SQLite and transcript telemetry for Antigravity (AGY), plus local log and Paseo usage adapters for Devin (`devin-acp`), Claude Code, Codex, OMP, Pi, OpenCode, and generic Paseo providers.
+- **Automatic coexistence with `agy-telemetry`:** When both plugins are installed on the same Paseo daemon, they coordinate through a shared PID heartbeat lease (`<paseoHome>/plugin-data/paseo-session-stats/owner.json`). `agy-telemetry` takes ownership of the unified split bottom capsule to prevent duplicate pills or duplicate polling, and `paseo-session-stats` automatically takes over if `agy-telemetry` is disabled or removed.
 
-## Coexistence with `agy-telemetry`
+## Setup
 
-When installed alongside `agy-telemetry` on the same Paseo host, both plugins coordinate via a shared PID heartbeat lease (`<paseoHome>/plugin-data/paseo-session-stats/owner.json`):
+Requires Paseo 0.18.2 or later on macOS or Linux. Open any agent conversation to see the speed pill in the composer, and click it to open the session stats popover. Display options are available in plugin settings. The plugin interface is primarily in Simplified Chinese. No separate account, API key, or build step is required.
 
-- `agy-telemetry` takes ownership so you get the unified split bottom capsule without duplicate pills or duplicate polling.
-- If `agy-telemetry` is uninstalled or stopped, `paseo-session-stats` automatically takes over and renders the standalone speed pill.
+## Settings, data access, and limits
+
+- **Settings:** Choose token units, display currency, reference pricing mode, pill placement (composer or workspace header), and whether to show the context pill. Cost figures are estimates based on reference API pricing, not official billing statements.
+- **Data access:** The daemon reads local Antigravity SQLite databases (read-only, with temporary local SQLite snapshots when needed to read WAL data) and local session transcripts or Paseo usage counters for other supported providers. Lease ownership state is stored locally under Paseo's `plugin-data/paseo-session-stats` directory.
+- **Network and privacy:** No data is uploaded to third-party telemetry services or model providers. All statistics are computed locally on the daemon host and sent only to connected Paseo clients for display.

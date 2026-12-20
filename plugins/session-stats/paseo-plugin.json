@@ -2,10 +2,17 @@
   "id": "paseo-session-stats",
   "name": "Paseo Session Stats",
   "description": "Real-time token throughput, TTFT, cache hit rate sparkline, and cost telemetry popover for all Paseo providers.",
+  "icon": "assets/icon.jpg",
+  "media": [
+    "assets/popover-en.jpg"
+  ],
   "translations": {
     "zh-CN": {
       "name": "会话速度与遥测",
-      "description": "为所有 Paseo Provider（AGY / Devin / Claude / Codex / OMP / Pi / OpenCode）提供底部速度胶囊与会话统计浮层。"
+      "description": "为所有 Paseo Provider（AGY / Devin / Claude / Codex / OMP / Pi / OpenCode）提供底部速度胶囊与会话统计浮层。",
+      "media": [
+        "assets/popover-zh.png"
+      ]
     }
   },
   "requirements": {

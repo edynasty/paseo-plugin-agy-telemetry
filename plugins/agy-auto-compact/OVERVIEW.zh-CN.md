@@ -5,10 +5,11 @@
 - **原生自动压缩**：使用 AGY 1.5.32 或更高版本时，插件在 Paseo 打开或重新打开 AGY 会话时设置 `AGY_CLI_AUTO_COMPACT_OVERRIDE`。AGY 可在同一轮内自行压缩，不需要额外发送 `/compact`，也不需要挂载全局 AGY Hook。
 - **中途刹车**：挂载可选的 AGY Hook 后，Paseo 可以在步骤之间停下前台回合，并发送带续跑提示词的 `/compact`。旧版 AGY 可用此方式；会话重开前临时调低阈值，也可以由刹车接管。原生模式已覆盖当前阈值时，刹车推迟 32K token 作为兜底。
 - **回合末兜底**：回合正常完成后若仍超过阈值，Paseo 可发送 `/compact`。回合末提示词留空时只压缩，不要求 AGY 继续任务。
+- **与 `agy-telemetry` 自动共存去重**：在 Paseo 的 `plugin-data/paseo-agy-auto-compact` 目录共享配置与 PID 心跳租约，同时安装 `agy-telemetry` 时自动避免重复挂载钩子与重复胶囊。
 
 ## 前置条件与配置
 
-需要 Paseo 0.18.2 或更高版本，并在 daemon 主机上配置 Antigravity CLI Provider。原生模式还需要 AGY 1.5.32 或更高版本。使用中途刹车需有 Node.js，并在**设置 > 插件 > AGY 自动压缩 > 上下文设置**中点击**一键挂载**。此操作会在 AGY 的 `hooks.json` 中注册 `PreInvocation` 命令，并将随附脚本复制到插件数据目录。插件不会自动修改 `hooks.json`。
+需要 Paseo 0.18.2 或更高版本，并在 daemon 主机上配置 Antigravity CLI Provider。原生模式还需要 AGY 1.5.32 或更高版本。使用中途刹车需有 Node.js，并在**设置 > 插件 > AGY 自动压缩 > 上下文设置**中点击**一键挂载**。此操作会在 AGY 的 `hooks.json` 中注册 `PreInvocation` 命令，并将内置脚本写入插件数据目录。插件不会自动修改 `hooks.json`。
 
 ## 设置项、数据访问与限制
 

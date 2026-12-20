@@ -5,10 +5,11 @@ Set a context limit for Antigravity (AGY) in Paseo. Choose a preset in the chat 
 - **Native auto-compaction:** On AGY 1.5.32 and later, the plugin supplies `AGY_CLI_AUTO_COMPACT_OVERRIDE` when Paseo opens or reopens an AGY session. AGY can compact within the same turn without a separate `/compact` message or a global AGY hook.
 - **Mid-turn brake:** With the optional AGY hook installed, Paseo can stop a foreground turn between steps and send `/compact` with a resume prompt. This works with older AGY versions and can apply a lower threshold before the session reopens. When native compaction already covers the active threshold, the brake waits for 32K additional tokens before intervening.
 - **End-of-turn fallback:** Paseo can send `/compact` after a completed turn that remains above the threshold. Leave the end-of-turn prompt blank to compact without asking AGY to continue the task.
+- **Automatic coexistence with `agy-telemetry`:** Shares configuration and a PID heartbeat lease under Paseo's `plugin-data/paseo-agy-auto-compact` directory so `agy-telemetry` and `paseo-agy-auto-compact` never register duplicate hooks or pills when installed together.
 
 ## Setup
 
-The plugin requires Paseo 0.18.2 or later and an Antigravity CLI provider on the daemon host. Native mode requires AGY 1.5.32 or later. For mid-turn braking, Node.js must be available and you must choose **Install hook** in **Settings > Plugins > AGY Auto Compact > Context limits**. That action registers a `PreInvocation` command in the AGY `hooks.json` and copies the bundled hook script to the plugin data directory. The plugin does not change `hooks.json` automatically.
+The plugin requires Paseo 0.18.2 or later and an Antigravity CLI provider on the daemon host. Native mode requires AGY 1.5.32 or later. For mid-turn braking, Node.js must be available and you must choose **Install hook** in **Settings > Plugins > AGY Auto Compact > Context limits**. That action registers a `PreInvocation` command in the AGY `hooks.json` and writes the embedded hook script to the plugin data directory. The plugin does not change `hooks.json` automatically.
 
 ## Settings, data access, and limits
 
