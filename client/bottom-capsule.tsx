@@ -15,6 +15,7 @@ import type { AgentObservation } from "./console/agents";
 import { AgentContextItem } from "./console/bottom/ContextItem";
 import { ObservationContext } from "./console/bottom/ObservationContext";
 import { contextStore } from "./console/context";
+import { externalConsoleStore } from "./console/externalConsole";
 import { tint } from "./console/theme";
 import { AccountsClientContext, useAccounts } from "./console/useAccounts";
 import {
@@ -32,6 +33,11 @@ function UnifiedBottomCapsuleInner(
   const { data: accountsData } = useAccounts();
   useSyncExternalStore(contextStore.subscribe, contextStore.snapshot);
   useSyncExternalStore(telemetryStore.subscribe, telemetryStore.snapshot);
+  const external = useSyncExternalStore(
+    externalConsoleStore.subscribe,
+    externalConsoleStore.getSnapshot,
+  );
+  const externalConsoleActive = Boolean(accountsData?.externalConsole?.active) || external.active;
 
   const rawAgentId = composer.context === "agent" ? composer.agent.metadata[AGENT_ID_METADATA_KEY] : null;
   const agentId = typeof rawAgentId === "string" && rawAgentId.length > 0 ? rawAgentId : null;
@@ -47,12 +53,14 @@ function UnifiedBottomCapsuleInner(
 
   const native = agentId ? contextStore.isNative(agentId) : false;
   const usage = agentId ? contextStore.get(agentId) : undefined;
-  const showLeft =
-    isAgyAgent &&
-    Boolean(accountsData) &&
-    !accountsData!.hiddenUi.context &&
-    !(native && accountsData!.hiddenUi.nativeContext) &&
-    Boolean(usage || autoCompact.data);
+  const ownsAutoCompact = autoCompact.data?.status.ownership?.isOwner === true;
+  const showLeft = externalConsoleActive
+    ? isAgyAgent && ownsAutoCompact
+    : isAgyAgent &&
+      Boolean(accountsData) &&
+      !accountsData!.hiddenUi.context &&
+      !(native && accountsData!.hiddenUi.nativeContext) &&
+      Boolean(usage || autoCompact.data);
 
   const settings = telemetryStore.getSettings();
   const snap =
@@ -82,7 +90,7 @@ function UnifiedBottomCapsuleInner(
           overflow: "hidden",
         }}
       >
-        <AgentContextItem {...props} splitPosition="left" />
+        <AgentContextItem {...props} splitPosition="left" compactOnly={externalConsoleActive} />
         <View
           style={{
             width: 1,
@@ -96,7 +104,7 @@ function UnifiedBottomCapsuleInner(
   }
 
   if (showLeft) {
-    return <AgentContextItem {...props} splitPosition="solo" />;
+    return <AgentContextItem {...props} splitPosition="solo" compactOnly={externalConsoleActive} />;
   }
 
   return <SessionStatsBottomTrigger {...props} client={client} splitPosition="solo" />;

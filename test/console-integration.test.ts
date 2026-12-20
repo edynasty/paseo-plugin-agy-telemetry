@@ -39,6 +39,7 @@ import {
   mergeUltraAllowanceQuota,
   parseOmpUltraAllowances,
 } from "../server/console/ompUltraQuota";
+import { detectExternalConsole } from "../server/console/externalConsole";
 import { dataDir as consoleDataDir } from "../server/console/paths";
 import { AccountStore } from "../server/console/store";
 import { listAllCliAppDataDirs, locateConversationDb } from "../server/paths";
@@ -663,5 +664,99 @@ describe("antigravity-console integration", () => {
     // Routing pool matching must ignore the Ultra monthly group.
     assert.equal(groupForPool(merged, "gemini")?.name, "Gemini Models");
     assert.equal(groupForPool(merged, "third-party")?.name, "Claude and GPT models");
+  });
+
+  it("detects external antigravity-accounts plugin and yields console hooks/usage source while keeping telemetry and auto-compact active", async () => {
+    const prevPaseo = process.env.PASEO_HOME;
+    const fakePaseo = makeTempDir("paseo-ext-console-");
+    const extPluginDir = join(fakePaseo, "custom-console-dir");
+    mkdirSync(extPluginDir, { recursive: true });
+    writeFileSync(
+      join(extPluginDir, "paseo-plugin.json"),
+      JSON.stringify({ id: "antigravity-accounts", name: "Antigravity Console" }),
+    );
+
+    // 1. Disabled external console -> inactive
+    writeFileSync(
+      join(fakePaseo, "config.json"),
+      JSON.stringify({
+        pluginsEnabled: true,
+        plugins: {
+          "agy-telemetry": { source: "directory", path: "/tmp/self", enabled: true },
+          "antigravity-accounts": { source: "directory", path: extPluginDir, enabled: false },
+        },
+      }),
+    );
+    assert.deepEqual(detectExternalConsole(fakePaseo), { active: false, pluginId: null });
+
+    // 2. Custom id detected via manifest id === "antigravity-accounts"
+    writeFileSync(
+      join(fakePaseo, "config.json"),
+      JSON.stringify({
+        pluginsEnabled: true,
+        plugins: {
+          "agy-telemetry": { source: "directory", path: "/tmp/self", enabled: true },
+          "my-console": { source: "directory", path: extPluginDir, enabled: true },
+        },
+      }),
+    );
+    assert.deepEqual(detectExternalConsole(fakePaseo), { active: true, pluginId: "my-console" });
+
+    // 3. Standard antigravity-accounts enabled -> server yields console hooks & usage source
+    writeFileSync(
+      join(fakePaseo, "config.json"),
+      JSON.stringify({
+        pluginsEnabled: true,
+        plugins: {
+          "agy-telemetry": { source: "directory", path: "/tmp/self", enabled: true },
+          "antigravity-accounts": { source: "directory", path: extPluginDir, enabled: true },
+        },
+      }),
+    );
+
+    process.env.PASEO_HOME = fakePaseo;
+    try {
+      const rpcs = new Map<string, (...args: unknown[]) => unknown>();
+      const hookNames: string[] = [];
+      let usageSources = 0;
+
+      const fakeServer = {
+        registerSettings() {
+          return {
+            read: async () => ({ status: "ready", values: { includeDesktopApp: true, pricingMode: "promo" } }),
+            subscribe: () => () => {},
+          };
+        },
+        handle(contract: { name: string }, handler: (...args: unknown[]) => unknown) {
+          rpcs.set(contract.name, handler);
+          return () => {};
+        },
+        addHook(name: string) {
+          hookNames.push(name);
+          return () => {};
+        },
+        registerUsageSource() {
+          usageSources += 1;
+          return () => {};
+        },
+      };
+
+      const stop = contributeServer(fakeServer as never);
+      assert.equal(usageSources, 0);
+      assert.equal(hookNames.includes("agent.create.before"), false);
+      assert.equal(hookNames.includes("agent.archive.after"), false);
+      assert.ok(hookNames.includes("agent.open.before"));
+      assert.ok(hookNames.includes("agent.turn.before"));
+      assert.ok(hookNames.includes("agent.turn.after"));
+      assert.ok(rpcs.has("console.ownership"));
+      assert.ok(rpcs.has("agy-telemetry.session-batch"));
+      assert.ok(rpcs.has("auto-compact.get"));
+      const ownership = rpcs.get("console.ownership")!({}) as { active: boolean; pluginId: string | null };
+      assert.deepEqual(ownership, { active: true, pluginId: "antigravity-accounts" });
+      await stop();
+    } finally {
+      if (prevPaseo === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevPaseo;
+    }
   });
 });

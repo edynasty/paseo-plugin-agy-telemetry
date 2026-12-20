@@ -97,7 +97,10 @@ type ManualUsageSourceRegistration = UsageSourceRegistration & { refresh?: "auto
  * Every fetch runs `agy -p /usage`, which refreshes the quota on Google's side, so like Paseo's
  * own Antigravity source this one refreshes only when asked instead of on Paseo's timer.
  */
-export function createUsageSource(service: AccountService): ManualUsageSourceRegistration {
+export function createUsageSource(
+  service: AccountService,
+  isYielded?: () => boolean,
+): ManualUsageSourceRegistration {
   return {
     id: "antigravity-accounts",
     label: "Antigravity accounts",
@@ -106,6 +109,7 @@ export function createUsageSource(service: AccountService): ManualUsageSourceReg
     input,
     async discover(scope: UsageScope) {
       if (scope.kind !== "global") return [];
+      if (isYielded?.()) return [];
       await service.init();
       return service.store.snapshot().accounts.map((account) => ({
         key: accountKey(account.id),

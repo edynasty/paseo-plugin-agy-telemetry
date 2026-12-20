@@ -5,8 +5,10 @@ import type {
   PluginSurfaceProps,
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
+import { useSyncExternalStore } from "react";
 import { observeAgents } from "./client/agents";
 import { createUnifiedBottomCapsule } from "./client/bottom-capsule";
+import { externalConsoleStore } from "./client/console/externalConsole";
 import { antigravityBrandMark, antigravityLogoSvg } from "./client/console/logo";
 import { messages } from "./client/console/messages";
 import { registerAntigravityConsoleClient } from "./client/console/register";
@@ -24,10 +26,14 @@ const settingsLogo = { svg: antigravityLogoSvg("settings") };
 const commandLogo = { svg: antigravityLogoSvg("command") };
 
 function ConsoleSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+  const external = useSyncExternalStore(
+    externalConsoleStore.subscribe,
+    externalConsoleStore.getSnapshot,
+  );
   return (
     <SidebarRow
       icon={sidebarLogo}
-      label="Antigravity 控制台"
+      label={external.active ? "AGY 统计看板" : "Antigravity 控制台"}
       active={currentScreen?.screenId === UNIFIED_SCREEN_ID}
       onPress={() => openScreen({ screenId: UNIFIED_SCREEN_ID })}
     />
@@ -71,7 +77,7 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addSettingsScreen({
       id: UNIFIED_SETTINGS_ID,
-      title: consoleTitle,
+      title: "AGY Powertools",
       icon: settingsLogo,
       Component: Screen,
     }),

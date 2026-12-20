@@ -45,6 +45,7 @@ import {
   WorkspaceDefaultsDialog,
 } from "./console/dialogs";
 import { displayLabel } from "./console/labels";
+import { externalConsoleStore } from "./console/externalConsole";
 import { antigravityLogoSvg } from "./console/logo";
 import { errorMessage, messages } from "./console/messages";
 import { SignIn } from "./console/signIn";
@@ -95,6 +96,7 @@ function UnifiedHeader({
   compact,
   summary,
   activeTab,
+  externalConsoleActive,
   refreshing,
   onRefresh,
   onAdd,
@@ -104,6 +106,7 @@ function UnifiedHeader({
   compact: boolean;
   summary: string | null;
   activeTab: UnifiedConsoleTab;
+  externalConsoleActive: boolean;
   refreshing: boolean;
   onRefresh(): void;
   onAdd(): void;
@@ -127,7 +130,7 @@ function UnifiedHeader({
             color: colors.foreground,
           }}
         >
-          {t("title")}
+          {externalConsoleActive ? "AGY Powertools" : t("title")}
         </Text>
         {summary ? (
           <Text numberOfLines={1} style={{ ...font.small, color: colors.foregroundMuted, ...tabular }}>
@@ -156,7 +159,7 @@ function UnifiedHeader({
             accessibilityLabel="导出 Markdown 报告"
             onPress={onExport}
           />
-        ) : (
+        ) : !externalConsoleActive ? (
           <Button
             colors={colors}
             variant="primary"
@@ -166,7 +169,7 @@ function UnifiedHeader({
             accessibilityLabel={t("add")}
             onPress={onAdd}
           />
-        )}
+        ) : null}
       </View>
     </View>
   );
@@ -316,8 +319,24 @@ export function UnifiedConsoleScreen({
   const toast = useToast();
   const { data, error, accept, refetch } = useAccounts();
   const cache = useQueryClient();
+  const externalSnap = useSyncExternalStore(
+    externalConsoleStore.subscribe,
+    externalConsoleStore.getSnapshot,
+  );
+  const externalConsoleActive = Boolean(data?.externalConsole?.active) || externalSnap.active;
+  const externalConsolePluginId =
+    data?.externalConsole?.pluginId ?? externalSnap.pluginId ?? "antigravity-accounts";
 
-  const [activeTab, setActiveTab] = useState<UnifiedConsoleTab>(() => resolveInitialTab(params));
+  const hasExplicitTabParam = Boolean(params && Object.keys(params).length > 0);
+  const [activeTab, setActiveTab] = useState<UnifiedConsoleTab>(() =>
+    !hasExplicitTabParam && externalConsoleActive ? "telemetry" : resolveInitialTab(params),
+  );
+  const userPickedTabRef = useRef(hasExplicitTabParam);
+  useEffect(() => {
+    if (externalConsoleActive && !userPickedTabRef.current && activeTab === "accounts") {
+      setActiveTab("telemetry");
+    }
+  }, [externalConsoleActive, activeTab]);
   const [logsErrorsOnly, setLogsErrorsOnly] = useState(false);
   const [telemetryConversationFilter, setTelemetryConversationFilter] = useState<string | null>(paramTelemetryConvId);
   const [telemetryRefreshSignal, setTelemetryRefreshSignal] = useState(0);
@@ -656,6 +675,7 @@ export function UnifiedConsoleScreen({
               compact={compact}
               summary={summary}
               activeTab={activeTab}
+              externalConsoleActive={externalConsoleActive}
               refreshing={refreshingAll || Boolean(data?.refreshing) || (isTelemetryTab && telemetryMeta.loading)}
               onRefresh={handleUnifiedRefresh}
               onAdd={() => {
@@ -672,6 +692,7 @@ export function UnifiedConsoleScreen({
               onlineSummary={onlineSummary}
               errorCount={telemetryMeta.errorCount}
               onSelect={(tab) => {
+                userPickedTabRef.current = true;
                 setOpenMenuId(null);
                 setActiveTab(tab);
               }}
@@ -701,6 +722,18 @@ export function UnifiedConsoleScreen({
           {/* TAB 1: ACCOUNTS & BILLS */}
           {activeTab === "accounts" ? (
             <View style={{ gap: compact ? space.xl : space.xxl, zIndex: openMenuId && !useModalMenu ? 20 : 0 }}>
+              {externalConsoleActive ? (
+                <Callout
+                  colors={canvas}
+                  tone="accent"
+                  icon="Info"
+                  title={`已与外部插件 ${externalConsolePluginId} 自动兼容共存`}
+                >
+                  <Muted colors={canvas}>
+                    多账号路由、自动切换、侧边栏额度条、产物与子代理面板已自动让位给独立安装的 Antigravity Console，避免重复显示与并发写入冲突。当前列表为只读镜像，深度统计、请求日志与自动压缩均可在本页正常使用。
+                  </Muted>
+                </Callout>
+              ) : null}
               {!data && !error ? (
                 <View
                   style={{

@@ -419,6 +419,12 @@ export const quotaRecoveryEventSchema = z.object({
 });
 export type QuotaRecoveryEvent = z.infer<typeof quotaRecoveryEventSchema>;
 
+export const externalConsoleStatusSchema = z.object({
+  active: z.boolean(),
+  pluginId: z.string().nullable(),
+});
+export type ExternalConsoleStatus = z.infer<typeof externalConsoleStatusSchema>;
+
 export const accountsStateSchema = z.object({
   /** Accounts in configured fallback priority order. */
   accounts: z.array(accountSummarySchema),
@@ -461,6 +467,8 @@ export const accountsStateSchema = z.object({
   refreshing: z.boolean().optional(),
   /** Recently recovered accounts that transitioned from exhausted to available. */
   recentRecoveries: z.array(quotaRecoveryEventSchema).optional(),
+  /** Present when an external antigravity-accounts plugin is detected on the same Paseo daemon. */
+  externalConsole: externalConsoleStatusSchema.optional(),
   /** Increases on every change; clients can compare it with the watch event. */
   revision: z.number().int().nonnegative(),
 });
@@ -468,6 +476,13 @@ export const accountsStateSchema = z.object({
 export type AccountsState = z.infer<typeof accountsStateSchema>;
 
 const empty = z.object({}).strict();
+
+/** Reports whether an external antigravity-accounts plugin currently owns console UI and routing hooks. */
+export const consoleOwnershipRpc = defineRpc({
+  name: "console.ownership",
+  input: empty,
+  output: externalConsoleStatusSchema,
+});
 
 /** Lists accounts. `refresh: true` re-checks every account's sign-in and quota first (a few seconds). */
 export const listAccountsRpc = defineRpc({

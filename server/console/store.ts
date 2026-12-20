@@ -273,6 +273,7 @@ export class AccountStore {
   private data: StoreData = storeSchema.parse({});
   private loaded: Promise<void> | null = null;
   private loadComplete = false;
+  private lastDiskStamp = "";
   private readOnlyError: Error | null = null;
   private writing: Promise<void> = Promise.resolve();
   private writeSeq = 0;
@@ -400,6 +401,31 @@ export class AccountStore {
 
   readonlyData(): Readonly<StoreData> {
     return this.data;
+  }
+
+  /** Read-only refresh from disk when an external antigravity-accounts plugin modifies accounts.json. */
+  async reloadFromDisk(): Promise<boolean> {
+    const file = this.filePath();
+    let stamp = "missing";
+    try {
+      const stat = await fs.stat(file);
+      stamp = `${stat.mtimeMs}:${stat.size}`;
+    } catch {
+      stamp = "missing";
+    }
+    if (stamp === this.lastDiskStamp && this.loadComplete) return false;
+    this.lastDiskStamp = stamp;
+    if (stamp === "missing") return false;
+    try {
+      const raw = await fs.readFile(file, "utf8");
+      const migrated = migrateLoadedStore(JSON.parse(raw));
+      this.data = migrated.data;
+      this.readOnlyError = migrated.unknownVersionError;
+      this.loadComplete = true;
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   snapshot(): StoreData {

@@ -7,6 +7,7 @@ import {
   cancelPendingSwitchRpc,
   cancelSignInRpc,
   clearCooldownRpc,
+  consoleOwnershipRpc,
   contextUsageRpc,
   conversationUsageDetailRpc,
   createAccountRpc,
@@ -56,6 +57,7 @@ import { AccountHistory } from "./accountHistory";
 import { AccountService } from "./accounts";
 import { ArtifactReader } from "./artifacts";
 import { ContextReader } from "./context";
+import { ExternalConsoleMonitor } from "./externalConsole";
 import { FallbackController } from "./fallback";
 import {
   AgentIdStamper,
@@ -75,15 +77,26 @@ import type { PaseoApi } from "./types";
 import { createUsageSource } from "./usage";
 
 export function registerAntigravityConsoleServer(server: PluginServerContext): () => Promise<void> {
+  const externalConsole = new ExternalConsoleMonitor();
+  const initialExternal = externalConsole.start();
+
   const history = new AccountHistory();
   const service = new AccountService(history);
-  const pending = new PendingSwitches(() => service.store.isWritable());
+  service.setReadOnlyMirror(initialExternal.active);
+  const pending = new PendingSwitches(() => !externalConsole.isActive() && service.store.isWritable());
   const stamper = new AgentIdStamper(pending);
   const hostPaseo = (server as { paseo?: PaseoApi }).paseo;
-  if (hostPaseo) stamper.stampAllLiveOnce(hostPaseo);
   const accountState = async () => {
+    const ext = externalConsole.refresh();
+    if (ext.active) {
+      await service.reloadFromDiskIfChanged();
+    }
     const state = await service.state();
-    return { ...state, problems: [...state.problems, ...pending.problems()] };
+    return {
+      ...state,
+      externalConsole: ext,
+      problems: [...state.problems, ...pending.problems()],
+    };
   };
   const context = new ContextReader();
   const stats = new UsageStatsReader(undefined, { history, currentAccounts: (at) => service.currentUsageAccounts(at) });
@@ -102,111 +115,185 @@ export function registerAntigravityConsoleServer(server: PluginServerContext): (
     state.accounts.find((account) => account.usable && account.status !== "signed-out")?.id ??
     null;
 
-  // Learn account state and model catalog once in the background according to the configured refresh scope.
-  const warmup = setTimeout(() => {
-    void ready
-      .then(async () => {
-        const mode = service.backgroundRefreshMode();
-        if (mode === "manual") return;
-        if (mode === "active") {
-          const state = await service.state();
-          const target = activeRefreshTarget(state);
-          if (target) await service.refreshOne(target);
-          await orchestrator.state(false, { background: true }).catch(() => undefined);
-          return;
-        }
-        await service.refreshAll();
-        await orchestrator.state(false, { background: true }).catch(() => undefined);
-      })
-      .catch((error: unknown) => {
-        console.error("antigravity-accounts: initial refresh failed", error);
-      });
-  }, 3000);
-
-  // Keep quota fresh for the sidebar and clear past reset windows promptly.
-  let quotaRunning = false;
-  const quotaTimer = setInterval(() => {
-    if (quotaRunning) return;
-    quotaRunning = true;
-    void ready
-      .then(async () => {
-        const mode = service.backgroundRefreshMode();
-        if (mode === "manual") return;
-        const state = await service.state();
-        const now = Date.now();
-        const due = new Set<string>();
-        const target = activeRefreshTarget(state);
-        if (target) due.add(target);
-        if (mode === "all") {
-          for (const account of state.accounts) {
-            if (!account.usable || account.status !== "signed-in" || !account.quota) continue;
-            const expired = account.quota.some((group) =>
-              group.buckets.some((bucket) => {
-                if (bucket.disabled || !bucket.resetTime) return false;
-                const resetAt = Date.parse(bucket.resetTime);
-                return Number.isFinite(resetAt) && resetAt <= now;
-              }),
-            );
-            if (expired) due.add(account.id);
-          }
-        }
-        await Promise.all([...due].map((id) => service.refreshOne(id)));
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        quotaRunning = false;
-      });
-  }, 3 * 60_000);
-  quotaTimer.unref?.();
-
-  let sweepRunning = false;
-  const sweepTimer = setInterval(() => {
-    if (sweepRunning) return;
-    sweepRunning = true;
-    void ready
-      .then(() => (service.backgroundRefreshMode() === "all" ? service.refreshAll() : undefined))
-      .catch(() => undefined)
-      .finally(() => {
-        sweepRunning = false;
-      });
-  }, 15 * 60_000);
-  sweepTimer.unref?.();
-
   const fallback = new FallbackController(service, pending, orchestrator);
-  const removers: Array<() => void | Promise<void>> = [
-    fallback.register(server, () =>
-      registerHooks(server, service, pending, fallback, {
-        stamper,
-        onTurnStart: (at) => service.syncUsageIdentity(at),
-        onConversationAccount: (conversationId, accountId, at = Date.now()) => {
-          const label = service.labelOf(accountId);
-          stats.recordConversationAccount(conversationId, accountId, at, label, null);
-          void service
-            .syncUsageIdentity()
-            .catch(() => undefined)
-            .then(() => {
-              stats.recordConversationAccount(conversationId, accountId, at, label);
-            });
-        },
-        onAgentArchived: (agentId) => {
-          context.forget(agentId);
-          subagents.forget(agentId);
-        },
-      }),
-    ),
-  ];
-  removers.push(...orchestrator.register());
-  server.registerUsageSource(createUsageSource(service));
+  let exclusiveActive = false;
+  let usageSourceRegistered = false;
+  let warmup: ReturnType<typeof setTimeout> | null = null;
+  let quotaTimer: ReturnType<typeof setInterval> | null = null;
+  let sweepTimer: ReturnType<typeof setInterval> | null = null;
+  let removers: Array<() => void | Promise<void>> = [];
+
+  const stopExclusiveServerFeatures = async () => {
+    if (!exclusiveActive) return;
+    exclusiveActive = false;
+    if (warmup) {
+      clearTimeout(warmup);
+      warmup = null;
+    }
+    if (quotaTimer) {
+      clearInterval(quotaTimer);
+      quotaTimer = null;
+    }
+    if (sweepTimer) {
+      clearInterval(sweepTimer);
+      sweepTimer = null;
+    }
+    fallback.cancelAllRetries();
+    const toRemove = removers.splice(0);
+    await Promise.allSettled(toRemove.map((remove) => Promise.resolve().then(() => remove())));
+  };
+
+  const startExclusiveServerFeatures = () => {
+    if (exclusiveActive || externalConsole.isActive()) return;
+    exclusiveActive = true;
+    if (hostPaseo) stamper.stampAllLiveOnce(hostPaseo);
+
+    warmup = setTimeout(() => {
+      if (!exclusiveActive || externalConsole.isActive()) return;
+      void ready
+        .then(async () => {
+          if (!exclusiveActive || externalConsole.isActive()) return;
+          const mode = service.backgroundRefreshMode();
+          if (mode === "manual") return;
+          if (mode === "active") {
+            const state = await service.state();
+            const target = activeRefreshTarget(state);
+            if (target) await service.refreshOne(target);
+            await orchestrator.state(false, { background: true }).catch(() => undefined);
+            return;
+          }
+          await service.refreshAll();
+          await orchestrator.state(false, { background: true }).catch(() => undefined);
+        })
+        .catch((error: unknown) => {
+          console.error("antigravity-accounts: initial refresh failed", error);
+        });
+    }, 3000);
+
+    let quotaRunning = false;
+    quotaTimer = setInterval(() => {
+      if (quotaRunning || !exclusiveActive || externalConsole.isActive()) return;
+      quotaRunning = true;
+      void ready
+        .then(async () => {
+          if (!exclusiveActive || externalConsole.isActive()) return;
+          const mode = service.backgroundRefreshMode();
+          if (mode === "manual") return;
+          const state = await service.state();
+          const now = Date.now();
+          const due = new Set<string>();
+          const target = activeRefreshTarget(state);
+          if (target) due.add(target);
+          if (mode === "all") {
+            for (const account of state.accounts) {
+              if (!account.usable || account.status !== "signed-in" || !account.quota) continue;
+              const expired = account.quota.some((group) =>
+                group.buckets.some((bucket) => {
+                  if (bucket.disabled || !bucket.resetTime) return false;
+                  const resetAt = Date.parse(bucket.resetTime);
+                  return Number.isFinite(resetAt) && resetAt <= now;
+                }),
+              );
+              if (expired) due.add(account.id);
+            }
+          }
+          await Promise.all([...due].map((id) => service.refreshOne(id)));
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          quotaRunning = false;
+        });
+    }, 3 * 60_000);
+    quotaTimer.unref?.();
+
+    let sweepRunning = false;
+    sweepTimer = setInterval(() => {
+      if (sweepRunning || !exclusiveActive || externalConsole.isActive()) return;
+      sweepRunning = true;
+      void ready
+        .then(() =>
+          exclusiveActive && !externalConsole.isActive() && service.backgroundRefreshMode() === "all"
+            ? service.refreshAll()
+            : undefined,
+        )
+        .catch(() => undefined)
+        .finally(() => {
+          sweepRunning = false;
+        });
+    }, 15 * 60_000);
+    sweepTimer.unref?.();
+
+    removers = [
+      fallback.register(server, () =>
+        registerHooks(server, service, pending, fallback, {
+          stamper,
+          onTurnStart: (at) => service.syncUsageIdentity(at),
+          onConversationAccount: (conversationId, accountId, at = Date.now()) => {
+            const label = service.labelOf(accountId);
+            stats.recordConversationAccount(conversationId, accountId, at, label, null);
+            void service
+              .syncUsageIdentity()
+              .catch(() => undefined)
+              .then(() => {
+                stats.recordConversationAccount(conversationId, accountId, at, label);
+              });
+          },
+          onAgentArchived: (agentId) => {
+            context.forget(agentId);
+            subagents.forget(agentId);
+          },
+        }),
+      ),
+      ...orchestrator.register(),
+    ];
+
+    if (!usageSourceRegistered) {
+      usageSourceRegistered = true;
+      server.registerUsageSource(createUsageSource(service, () => externalConsole.isActive()));
+    }
+  };
+
+  if (!initialExternal.active) {
+    startExclusiveServerFeatures();
+  } else {
+    console.log(
+      `[agy-telemetry] Detected external Antigravity Console (${initialExternal.pluginId}); yielding console hooks, usage source, and background quota polling.`,
+    );
+  }
+
+  const stopExternalWatch = externalConsole.onChange((next) => {
+    service.setReadOnlyMirror(next.active);
+    if (next.active) {
+      console.log(
+        `[agy-telemetry] External Antigravity Console (${next.pluginId}) enabled; yielding console hooks and UI.`,
+      );
+      void stopExclusiveServerFeatures().finally(() => service.notifyExternalChange());
+    } else {
+      console.log("[agy-telemetry] External Antigravity Console disabled; activating built-in console.");
+      void service
+        .reloadFromDiskIfChanged()
+        .catch(() => undefined)
+        .finally(() => {
+          startExclusiveServerFeatures();
+          service.notifyExternalChange();
+        });
+    }
+  });
+
+  server.handle(consoleOwnershipRpc, () => externalConsole.refresh());
 
   server.handle(listAccountsRpc, async ({ refresh }, { paseo }) => {
-    stamper.stampAllLiveOnce(paseo);
+    if (!externalConsole.isActive()) stamper.stampAllLiveOnce(paseo);
     await ready;
-    if (refresh) service.startRefreshAll({ forcePlan: true });
+    if (refresh && !externalConsole.isActive()) service.startRefreshAll({ forcePlan: true });
     return accountState();
   });
 
   server.handle(refreshAccountsRpc, async ({ accountId, async: runAsync }) => {
     await ready;
+    if (externalConsole.isActive()) {
+      return accountState();
+    }
     if (accountId) {
       service.requireAccount(accountId);
       if (runAsync) {
@@ -420,19 +507,22 @@ export function registerAntigravityConsoleServer(server: PluginServerContext): (
 
   server.handle(usageStatsRpc, async (filter, { paseo }) => {
     await ready;
-    await service.syncUsageIdentity();
+    if (externalConsole.isActive()) await service.reloadFromDiskIfChanged();
+    else await service.syncUsageIdentity();
     return stats.summary(filter, (id) => service.labelOf(id), pricing.snapshot(), paseo);
   });
 
   server.handle(usageDailyRpc, async (filter) => {
     await ready;
-    await service.syncUsageIdentity();
+    if (externalConsole.isActive()) await service.reloadFromDiskIfChanged();
+    else await service.syncUsageIdentity();
     return stats.daily(filter, pricing.snapshot());
   });
 
   server.handle(conversationUsageDetailRpc, async ({ conversationId, ...filter }) => {
     await ready;
-    await service.syncUsageIdentity();
+    if (externalConsole.isActive()) await service.reloadFromDiskIfChanged();
+    else await service.syncUsageIdentity();
     return stats.conversationDetail(conversationId, (id) => service.labelOf(id), pricing.snapshot(), filter);
   });
 
@@ -455,13 +545,13 @@ export function registerAntigravityConsoleServer(server: PluginServerContext): (
   });
 
   server.handle(contextUsageRpc, async ({ agentIds }, { paseo }) => {
-    stamper.stampAllLiveOnce(paseo);
+    if (!externalConsole.isActive()) stamper.stampAllLiveOnce(paseo);
     await ready;
     return context.usage(paseo, agentIds, pricing.snapshot());
   });
 
   server.handle(agentTelemetryRpc, async ({ agentId }, { paseo }) => {
-    stamper.stampAllLiveOnce(paseo);
+    if (!externalConsole.isActive()) stamper.stampAllLiveOnce(paseo);
     await ready;
     return context.telemetry(paseo, agentId, pricing.snapshot(), (conversationId) =>
       stats.subagentTotals(conversationId, pricing.snapshot()),
@@ -513,7 +603,7 @@ export function registerAntigravityConsoleServer(server: PluginServerContext): (
 
   // Must return synchronously: a returned promise closes the subscription when it settles.
   server.handle(watchAccountsSubscription, (_input, { paseo, push, signal }) => {
-    stamper.stampAllLiveOnce(paseo);
+    if (!externalConsole.isActive()) stamper.stampAllLiveOnce(paseo);
     const stop = service.onChange((revision) => {
       void push({ revision }).catch(() => undefined);
     });
@@ -522,11 +612,10 @@ export function registerAntigravityConsoleServer(server: PluginServerContext): (
   });
 
   return async () => {
-    clearTimeout(warmup);
-    clearInterval(quotaTimer);
-    clearInterval(sweepTimer);
+    stopExternalWatch();
+    externalConsole.stop();
+    await stopExclusiveServerFeatures();
     fallback.dispose();
-    await Promise.allSettled(removers.map((remove) => Promise.resolve().then(() => remove())));
     stats.dispose();
     subagents.dispose();
     await service.dispose();

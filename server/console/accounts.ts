@@ -272,6 +272,8 @@ export class AccountService {
   private activeProbeSlots = 0;
   private readonly probeSlotQueue: Array<() => void> = [];
   private disposed = false;
+  private readOnlyMirror = false;
+  private lastStatusStamp = "";
   private cooldownProvider: (accountId: string) => AccountCooldown[] = () => [];
   private modelProvider: (accountId: string) => string[] | null = () => null;
   private defaultResolver: (accounts: readonly AccountSummary[], strategy: FallbackStrategy) => string | null = () => null;
@@ -689,7 +691,7 @@ export class AccountService {
         const normalized = normalizeAccountEmail(account.email);
         if (normalized) this.lastKnownEmails.set(account.id, normalized);
       }
-      if (this.store.readonlyData().systemHidden && !this.canHideSystem() && this.store.isWritable()) {
+      if (!this.readOnlyMirror && this.store.readonlyData().systemHidden && !this.canHideSystem() && this.store.isWritable()) {
         await this.store
           .update((data) => {
             this.reconcileSystemHiddenInStore(data);
@@ -698,7 +700,7 @@ export class AccountService {
             console.warn("antigravity-accounts: could not persist systemHidden restore during init", error);
           });
       }
-      if (this.usageHistory) {
+      if (this.usageHistory && !this.readOnlyMirror) {
         this.usageHistory.refresh();
         for (const acc of this.buildAccountsSnapshot({ includeHiddenSystem: true, rawSystem: true })) {
           const runtime = this.runtime.get(acc.id);
@@ -867,10 +869,57 @@ export class AccountService {
     }
   }
 
+  setReadOnlyMirror(mirror: boolean): void {
+    this.readOnlyMirror = mirror;
+  }
+
+  /** Reloads accounts.json and status.json read-only when another plugin owns writes. */
+  async reloadFromDiskIfChanged(): Promise<boolean> {
+    await this.init();
+    const storeChanged = await this.store.reloadFromDisk();
+    let statusChanged = false;
+    const file = statusFile();
+    let stamp = "missing";
+    try {
+      const stat = await fs.stat(file);
+      stamp = `${stat.mtimeMs}:${stat.size}`;
+    } catch {
+      stamp = "missing";
+    }
+    if (stamp !== this.lastStatusStamp) {
+      this.lastStatusStamp = stamp;
+      if (stamp !== "missing") {
+        try {
+          const raw = JSON.parse(await fs.readFile(file, "utf8")) as Record<string, RuntimeStatus>;
+          this.runtime.clear();
+          for (const [id, status] of Object.entries(raw)) {
+            if (id === SYSTEM_ACCOUNT_ID || this.store.get(id)) {
+              this.runtime.set(id, { ...UNKNOWN, ...status });
+            }
+          }
+          statusChanged = true;
+        } catch {
+          // Ignore transient partial read from external plugin
+        }
+      }
+    }
+    return storeChanged || statusChanged;
+  }
+
+  /** Bumps revision and notifies watch clients without writing status.json. */
+  notifyExternalChange(): void {
+    if (this.disposed) return;
+    this.revision += 1;
+    if (this.notifyTimer) return;
+    this.notifyTimer = setTimeout(() => {
+      this.emitRevision();
+    }, CHANGE_DEBOUNCE_MS);
+  }
+
   private changed(): void {
     if (this.disposed) return;
     this.revision += 1;
-    this.saveStatuses();
+    if (!this.readOnlyMirror) this.saveStatuses();
     if (this.notifyTimer) return;
     this.notifyTimer = setTimeout(() => {
       this.emitRevision();

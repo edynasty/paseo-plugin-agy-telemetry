@@ -1,13 +1,14 @@
 {
   "id": "agy-telemetry",
   "name": "AGY Powertools Telemetry",
-  "description": "Antigravity multi-account routing & fallback, quota popover, subagents & artifacts panels, interactive question/task cards, Orchestrator settings, and full per-session throughput, routing, cache, and cost telemetry in Paseo.",
+  "description": "Antigravity multi-account routing, quota popover (Gemini, Claude/GPT, Ultra monthly allowance), auto-compact, subagents and artifacts panels, and full per-session throughput, cache, and cost telemetry in Paseo.",
   "icon": "assets/icon.png",
-  "media": ["assets/dashboard.png"],
+  "media": ["assets/dashboard-en.png"],
   "translations": {
     "zh-CN": {
       "name": "AGY Powertools 统计看板",
-      "description": "集 Antigravity 多账号智能路由与自动切换、侧边栏额度条、子代理与产物面板、提问/任务卡片、Orchestrator 设置、会话吞吐缓存弹窗、路由变体追踪与完整用量统计看板于一体。"
+      "description": "集 Antigravity 多账号智能路由与自动切换、侧边栏额度条（含 Ultra 月度额度）、自动上下文压缩、子代理与产物面板、会话吞吐缓存弹窗、路由变体追踪与完整用量统计看板于一体，支持与独立控制台及自动压缩插件零冲突共存。",
+      "media": ["assets/dashboard.png"]
     }
   },
   "requirements": {

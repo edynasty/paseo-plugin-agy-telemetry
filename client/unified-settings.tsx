@@ -132,6 +132,8 @@ export function UnifiedSettingsContent({
   const vals: TelemetrySettingsValues =
     settings.status === "ready" ? settings.values : telemetryStore.getSettings();
   const telemetryDisabled = settings.status !== "ready" || settings.saving;
+  const externalConsoleActive = Boolean(data?.externalConsole?.active);
+  const externalConsolePluginId = data?.externalConsole?.pluginId ?? "antigravity-accounts";
 
   const currencyOptions = SUPPORTED_CURRENCIES.map((code) => ({
     value: code,
@@ -140,8 +142,20 @@ export function UnifiedSettingsContent({
 
   return (
     <View style={{ gap: space.xl }}>
+      {externalConsoleActive ? (
+        <Callout
+          colors={canvas}
+          tone="accent"
+          icon="Info"
+          title={`多账号与控制台由 ${externalConsolePluginId} 接管`}
+        >
+          <Muted colors={canvas}>
+            已检测到独立安装的 Antigravity Console。账号路由、自动切换、侧边栏额度与面板设置请前往独立插件修改；本页继续独立管理统计看板、会话速度胶囊与自动压缩。
+          </Muted>
+        </Callout>
+      ) : null}
       {/* 1. Multi-account routing & fallback */}
-      {data ? (
+      {data && !externalConsoleActive ? (
         <View style={{ gap: space.md }}>
           <ConsoleSectionHeader visual={visual} title="多账号与路由策略" />
           <ConsoleSettingsCard visual={visual}>
@@ -485,7 +499,7 @@ export function UnifiedSettingsContent({
               onValueChange={(showContextPill) => void saveTelemetryPatch({ showContextPill })}
             />
           </ConsoleSettingsRow>
-          {data ? (
+          {data && !externalConsoleActive ? (
             <>
               <ConsoleSettingsRow
                 visual={visual}

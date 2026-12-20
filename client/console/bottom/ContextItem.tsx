@@ -38,9 +38,16 @@ import { closePopover, usePopoverOpen } from "./popoverState";
 
 export interface AgentContextItemProps extends PluginComposerItemProps {
   splitPosition?: "left" | "solo";
+  /** When external antigravity-accounts renders the context bar, only show Auto-Compact threshold. */
+  compactOnly?: boolean;
 }
 
-export function AgentContextItem({ theme, layout, splitPosition = "solo" }: AgentContextItemProps) {
+export function AgentContextItem({
+  theme,
+  layout,
+  splitPosition = "solo",
+  compactOnly = false,
+}: AgentContextItemProps) {
   const { colors } = theme;
   const composer = useComposer();
   const { data } = useAccounts();
@@ -89,11 +96,15 @@ export function AgentContextItem({ theme, layout, splitPosition = "solo" }: Agen
   const native = contextStore.isNative(agentId);
   const usage = contextStore.get(agentId);
   const acState = autoCompact.data ?? null;
-  if (!data || data.hiddenUi.context || (native && data.hiddenUi.nativeContext)) {
-    return null;
-  }
-  if (!usage && !acState) {
-    return null;
+  if (compactOnly) {
+    if (!acState) return null;
+  } else {
+    if (!data || data.hiddenUi.context || (native && data.hiddenUi.nativeContext)) {
+      return null;
+    }
+    if (!usage && !acState) {
+      return null;
+    }
   }
 
   const telemetry = telemetryQuery.data ?? null;
@@ -247,7 +258,7 @@ export function AgentContextItem({ theme, layout, splitPosition = "solo" }: Agen
             size={13}
             color={triggerToneColor ?? colors.foregroundMuted}
           />
-          {triggerStatus ? (
+          {!compactOnly && triggerStatus ? (
             <>
               <Text
                 numberOfLines={1}
