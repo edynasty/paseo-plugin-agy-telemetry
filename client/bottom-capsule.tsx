@@ -15,7 +15,7 @@ import type { AgentObservation } from "./console/agents";
 import { AgentContextItem } from "./console/bottom/ContextItem";
 import { ObservationContext } from "./console/bottom/ObservationContext";
 import { contextStore } from "./console/context";
-import { radius, tint } from "./console/theme";
+import { tint } from "./console/theme";
 import { AccountsClientContext, useAccounts } from "./console/useAccounts";
 import {
   SessionStatsBottomTrigger,
@@ -74,18 +74,20 @@ function UnifiedBottomCapsuleInner(
         style={{
           flexDirection: "row",
           alignItems: "center",
-          borderRadius: radius.md,
+          height: 26,
+          borderRadius: 999,
           borderWidth: 1,
-          borderColor: tint(colors.foreground, 0.1),
-          backgroundColor: tint(colors.foreground, 0.03),
+          borderColor: tint(colors.foreground, 0.09),
+          backgroundColor: tint(colors.foreground, 0.04),
+          overflow: "hidden",
         }}
       >
         <AgentContextItem {...props} splitPosition="left" />
         <View
           style={{
             width: 1,
-            height: 14,
-            backgroundColor: tint(colors.foreground, 0.12),
+            height: 12,
+            backgroundColor: tint(colors.foreground, 0.13),
           }}
         />
         <SessionStatsBottomTrigger {...props} client={client} splitPosition="right" />

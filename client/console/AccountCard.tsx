@@ -3,6 +3,7 @@ import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { memo, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import {
+  isUltraMonthlyGroup,
   isWeeklyQuotaBucket,
   resolveWeeklyBucketPoolKey,
   type AccountSummary,
@@ -13,7 +14,12 @@ import {
 import type { ConsoleVisualTheme } from "./consoleThemes";
 import { approxUsd, percent, relative, upper } from "./format";
 import { displayLabel } from "./labels";
-import { antigravityBrandLogoSvg } from "./logo";
+import {
+  antigravityBrandLogoSvg,
+  antigravityBrandMark,
+  claudeStarburstMark,
+  ompBrandMark,
+} from "./logo";
 import { messages } from "./messages";
 import { insightsMessages } from "./insightsMessages";
 import { inlinePaceFits } from "./insights/pace";
@@ -152,6 +158,16 @@ function Meter({
   );
 }
 
+const ANTIGRAVITY_GROUP_LOGO = { svg: antigravityBrandMark };
+const CLAUDE_GROUP_LOGO = { svg: claudeStarburstMark };
+const OMP_GROUP_LOGO = { svg: ompBrandMark };
+
+function groupLogo(group: QuotaGroup) {
+  if (isUltraMonthlyGroup(group)) return OMP_GROUP_LOGO;
+  if (/claude|gpt|3p|third/i.test(group.name)) return CLAUDE_GROUP_LOGO;
+  return ANTIGRAVITY_GROUP_LOGO;
+}
+
 function QuotaGroupView({
   visual,
   group,
@@ -183,9 +199,11 @@ function QuotaGroupView({
     return weeklyEstimates.find((item) => item.pool === pool) ?? null;
   };
   const hasPace = group.buckets.some((bucket) => quotaPace(bucket, now) !== null);
+  const singleBucket = group.buckets.length === 1;
   return (
     <View style={{ gap: space.sm }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+        <Icon icon={groupLogo(group)} size={12} color={colors.foregroundMuted} />
         <Text numberOfLines={1} style={{ ...font.overline, color: colors.foregroundMuted, flexShrink: 1 }}>
           {upper(group.name, locale)}
         </Text>
@@ -207,7 +225,9 @@ function QuotaGroupView({
       {rows.map(([left, right]) => (
         <View key={left.id} style={{ flexDirection: "row", gap: compact ? space.lg : space.xl }}>
           <Meter visual={visual} bucket={left} label={windowName(left, group.buckets, t)} now={now} locale={locale} estimate={estimateFor(left)} />
-          <Meter visual={visual} bucket={right} label={right ? windowName(right, group.buckets, t) : ""} now={now} locale={locale} estimate={estimateFor(right)} />
+          {!singleBucket ? (
+            <Meter visual={visual} bucket={right} label={right ? windowName(right, group.buckets, t) : ""} now={now} locale={locale} estimate={estimateFor(right)} />
+          ) : null}
         </View>
       ))}
     </View>

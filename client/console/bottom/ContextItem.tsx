@@ -198,13 +198,20 @@ export function AgentContextItem({ theme, layout, splitPosition = "solo" }: Agen
   const splitTriggerOverrides =
     splitPosition === "left"
       ? {
-          borderTopRightRadius: 0,
-          borderBottomRightRadius: 0,
-          borderTopLeftRadius: Math.max(0, radius.md - 1),
-          borderBottomLeftRadius: Math.max(0, radius.md - 1),
-          paddingHorizontal: 7,
+          height: 24,
+          paddingVertical: 0,
+          paddingLeft: 9,
+          paddingRight: 8,
+          gap: 4,
+          borderRadius: 0,
         }
-      : {};
+      : {
+          height: 26,
+          paddingVertical: 0,
+          paddingHorizontal: 9,
+          gap: 5,
+          borderRadius: 999,
+        };
 
   return (
     <BottomPopover
@@ -237,7 +244,7 @@ export function AgentContextItem({ theme, layout, splitPosition = "solo" }: Agen
         <>
           <Icon
             name="Gauge"
-            size={14}
+            size={13}
             color={triggerToneColor ?? colors.foregroundMuted}
           />
           {triggerStatus ? (
@@ -245,21 +252,21 @@ export function AgentContextItem({ theme, layout, splitPosition = "solo" }: Agen
               <Text
                 numberOfLines={1}
                 style={{
-                  ...font.small,
+                  fontSize: 12,
+                  lineHeight: 16,
                   ...tabular,
-                  fontWeight: triggerStatus.nearCompaction ? "600" : "400",
+                  fontWeight: triggerStatus.nearCompaction ? "600" : "500",
                   color: triggerToneColor ?? colors.foreground,
                 }}
               >
-                {acConfig?.enabled && thresholdLabel
-                  ? `${triggerStatus.usedText}/${thresholdLabel}`
-                  : triggerStatus.usedText}
+                {triggerStatus.usedText}
               </Text>
               {triggerStatus.pctText ? (
                 <Text
                   numberOfLines={1}
                   style={{
-                    ...font.small,
+                    fontSize: 12,
+                    lineHeight: 16,
                     ...tabular,
                     fontWeight: triggerStatus.nearCompaction ? "600" : "400",
                     color: triggerToneColor ?? colors.foregroundMuted,
@@ -271,16 +278,16 @@ export function AgentContextItem({ theme, layout, splitPosition = "solo" }: Agen
               {triggerStatus.compacted ? (
                 <View
                   style={{
-                    paddingHorizontal: 5,
+                    paddingHorizontal: 4,
                     paddingVertical: 1,
-                    borderRadius: radius.sm,
+                    borderRadius: 999,
                     backgroundColor: tint(colors.accent, 0.14),
                   }}
                 >
                   <Text
                     style={{
                       fontSize: 10,
-                      lineHeight: 14,
+                      lineHeight: 13,
                       fontWeight: "600",
                       color: colors.accent,
                     }}
@@ -294,12 +301,14 @@ export function AgentContextItem({ theme, layout, splitPosition = "solo" }: Agen
             <Text
               numberOfLines={1}
               style={{
-                ...font.small,
+                fontSize: 12,
+                lineHeight: 16,
                 ...tabular,
+                fontWeight: "500",
                 color: acConfig?.enabled ? colors.foreground : colors.foregroundMuted,
               }}
             >
-              {acConfig?.enabled && thresholdLabel ? thresholdLabel : "自动压缩已关"}
+              {acConfig?.enabled && thresholdLabel ? thresholdLabel : "压缩已关"}
             </Text>
           )}
         </>

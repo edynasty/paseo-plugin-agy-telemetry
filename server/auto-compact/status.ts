@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AutoCompactStatus } from "../../shared/auto-compact";
 import type { PluginLeaseStatus } from "../plugin-lease";
+import { BRAKE_HOOK_SCRIPT_SOURCE } from "./brake-script-source";
 import {
   ensureDataDirs,
   getConfigPath,
@@ -188,12 +189,14 @@ export function hasAutoCompactHook(hooks: AgyHooksFile): boolean {
   return false;
 }
 
-function copyHookScriptToDataDir(sourcePath: string): string {
+export function materializeHookScriptToDataDir(sourcePath: string | null): string {
   ensureDataDirs();
   const targetPath = getInstalledHookScriptPath();
+  const srcBuf = sourcePath
+    ? fs.readFileSync(sourcePath)
+    : Buffer.from(BRAKE_HOOK_SCRIPT_SOURCE, "utf8");
   try {
     if (fs.existsSync(targetPath)) {
-      const srcBuf = fs.readFileSync(sourcePath);
       const dstBuf = fs.readFileSync(targetPath);
       if (srcBuf.equals(dstBuf)) return targetPath;
     }
@@ -201,7 +204,7 @@ function copyHookScriptToDataDir(sourcePath: string): string {
     // fall through
   }
   const tmpPath = `${targetPath}.${process.pid}.tmp`;
-  fs.copyFileSync(sourcePath, tmpPath);
+  fs.writeFileSync(tmpPath, srcBuf);
   fs.chmodSync(tmpPath, 0o755);
   fs.renameSync(tmpPath, targetPath);
   return targetPath;
@@ -212,8 +215,7 @@ export function syncInstalledHookScript(): void {
     const installedPath = getInstalledHookScriptPath();
     if (!fs.existsSync(installedPath)) return;
     const bundledPath = resolveBundledHookScriptPath();
-    if (!bundledPath) return;
-    copyHookScriptToDataDir(bundledPath);
+    materializeHookScriptToDataDir(bundledPath);
   } catch (err) {
     console.error("[agy-auto-compact] Failed to sync installed hook script:", err);
   }
@@ -246,31 +248,18 @@ export function getAutoCompactStatus(ownership: PluginLeaseStatus): AutoCompactS
 export function installAutoCompactHook() {
   const hooksFilePath = getHooksFilePath();
   const bundledScriptPath = resolveBundledHookScriptPath();
-  if (!bundledScriptPath) {
-    const missingPath = toDisplayPath(path.join(process.cwd(), "scripts", HOOK_SCRIPT_BASENAME));
-    return {
-      hookInstalled: false,
-      code: "script_missing" as const,
-      hookScriptPath: missingPath,
-      message: `Hook script not found: ${missingPath}`,
-    };
-  }
-
   const hooks = readHooksFile(hooksFilePath);
   if (hasAutoCompactHook(hooks)) {
+    const stablePath = materializeHookScriptToDataDir(bundledScriptPath);
     return {
       hookInstalled: true,
       code: "already_installed" as const,
-      hookScriptPath: toDisplayPath(
-        fs.existsSync(getInstalledHookScriptPath())
-          ? getInstalledHookScriptPath()
-          : bundledScriptPath,
-      ),
-      message: "AGY PreInvocation hook is already installed.",
+      hookScriptPath: toDisplayPath(stablePath),
+      message: "AGY PreInvocation Hook 已挂载，无需重复安装。",
     };
   }
 
-  const stableScriptPath = copyHookScriptToDataDir(bundledScriptPath);
+  const stableScriptPath = materializeHookScriptToDataDir(bundledScriptPath);
   const nodeBin = resolveNodeBinary();
   const command = `${quoteCommandArg(nodeBin)} ${quoteCommandArg(stableScriptPath)}`;
 
@@ -323,6 +312,6 @@ export function installAutoCompactHook() {
     hookInstalled: true,
     code: "installed" as const,
     hookScriptPath: toDisplayPath(stableScriptPath),
-    message: "AGY PreInvocation hook installed.",
+    message: "已自动挂载 AGY PreInvocation Hook，所有 Paseo 托管的 AGY 会话即刻生效。",
   };
 }

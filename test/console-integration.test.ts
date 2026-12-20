@@ -22,6 +22,23 @@ import {
   parseThresholdInput,
 } from "../shared/auto-compact";
 import { resolveActiveRate } from "../shared/pricing";
+import {
+  OMP_ULTRA_BUCKET_ID,
+  OMP_ULTRA_GROUP_NAME,
+  groupForPool,
+  ultraMonthlyGroup,
+  type QuotaGroup,
+} from "../shared/console/contracts";
+import {
+  getInstalledHookScriptPath,
+  installAutoCompactHook,
+  materializeHookScriptToDataDir,
+} from "../server/auto-compact/status";
+import {
+  isUltraPlan,
+  mergeUltraAllowanceQuota,
+  parseOmpUltraAllowances,
+} from "../server/console/ompUltraQuota";
 import { dataDir as consoleDataDir } from "../server/console/paths";
 import { AccountStore } from "../server/console/store";
 import { listAllCliAppDataDirs, locateConversationDb } from "../server/paths";
@@ -537,5 +554,114 @@ describe("antigravity-console integration", () => {
       if (prevPaseo === undefined) delete process.env.PASEO_HOME;
       else process.env.PASEO_HOME = prevPaseo;
     }
+  });
+
+  it("installAutoCompactHook materializes embedded brake script even outside plugin cwd", () => {
+    const prevPaseo = process.env.PASEO_HOME;
+    const prevGeminiDir = process.env.ANTIGRAVITY_GEMINI_DIR;
+    const prevCwd = process.cwd();
+    const root = makeTempDir("agy-hook-install-");
+    const fakePaseo = join(root, "paseo");
+    const fakeGemini = join(root, "gemini");
+    const isolatedCwd = join(root, "unrelated-cwd");
+    mkdirSync(fakePaseo, { recursive: true });
+    mkdirSync(fakeGemini, { recursive: true });
+    mkdirSync(isolatedCwd, { recursive: true });
+
+    process.env.PASEO_HOME = fakePaseo;
+    process.env.ANTIGRAVITY_GEMINI_DIR = fakeGemini;
+    process.chdir(isolatedCwd);
+    try {
+      // Directly exercise the embedded fallback (bundled runtime with no disk scripts/ dir)
+      const fallbackPath = materializeHookScriptToDataDir(null);
+      assert.equal(fallbackPath, getInstalledHookScriptPath());
+      assert.equal(existsSync(fallbackPath), true);
+      const embeddedSource = readFileSync(fallbackPath, "utf8");
+      assert.ok(embeddedSource.includes("paseo-agy-auto-compact"));
+
+      // Exercise full hook installation into an isolated hooks.json
+      const result = installAutoCompactHook();
+      assert.equal(result.hookInstalled, true);
+      assert.equal(result.code, "installed");
+      assert.equal(existsSync(join(fakeGemini, "config", "hooks.json")), true);
+    } finally {
+      process.chdir(prevCwd);
+      if (prevPaseo === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevPaseo;
+      if (prevGeminiDir === undefined) delete process.env.ANTIGRAVITY_GEMINI_DIR;
+      else process.env.ANTIGRAVITY_GEMINI_DIR = prevGeminiDir;
+    }
+  });
+
+  it("OMP Ultra monthly allowance parses and merges only onto matching Ultra accounts without affecting routing pools", () => {
+    const sample = JSON.stringify({
+      reports: [
+        {
+          provider: "google-ai-ultra",
+          fetchedAt: 1797775522124,
+          metadata: { email: "UltraUser@Example.com" },
+          limits: [
+            {
+              id: "monthly",
+              window: { id: "monthly", resetsAt: 1798790400000 },
+              amount: { remainingFraction: 0.71 },
+            },
+          ],
+        },
+        {
+          provider: "anthropic",
+          fetchedAt: 1797775522124,
+          limits: [{ id: "5h", amount: { remainingFraction: 0.5 } }],
+        },
+      ],
+    });
+
+    const parsed = parseOmpUltraAllowances(sample);
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0]?.email, "ultrauser@example.com");
+    assert.equal(parsed[0]?.remainingFraction, 0.71);
+    assert.equal(parsed[0]?.resetTime, new Date(1798790400000).toISOString());
+
+    const baseQuota: QuotaGroup[] = [
+      {
+        name: "Gemini Models",
+        buckets: [{ id: "gemini-5h", name: "5h", window: "5h", remainingFraction: 0.8, resetTime: null, disabled: false }],
+      },
+      {
+        name: "Claude and GPT models",
+        buckets: [{ id: "claude-5h", name: "5h", window: "5h", remainingFraction: 1, resetTime: null, disabled: false }],
+      },
+    ];
+
+    assert.equal(isUltraPlan("Google AI Ultra"), true);
+    assert.equal(isUltraPlan("Google AI Pro"), false);
+
+    // Non-Ultra plan does not get the monthly allowance group.
+    assert.equal(
+      mergeUltraAllowanceQuota(baseQuota, { plan: "Google AI Pro", email: "ultrauser@example.com" }, parsed),
+      baseQuota,
+    );
+    // Wrong email on Ultra plan does not get another email's monthly allowance.
+    assert.equal(
+      mergeUltraAllowanceQuota(baseQuota, { plan: "Google AI Ultra", email: "other@example.com" }, parsed),
+      baseQuota,
+    );
+
+    const merged = mergeUltraAllowanceQuota(
+      baseQuota,
+      { plan: "Google AI Ultra", email: "ultrauser@example.com" },
+      parsed,
+    );
+    assert.ok(merged);
+    assert.equal(merged.length, 3);
+    const ultra = ultraMonthlyGroup(merged);
+    assert.ok(ultra);
+    assert.equal(ultra.name, OMP_ULTRA_GROUP_NAME);
+    assert.equal(ultra.buckets[0]?.id, OMP_ULTRA_BUCKET_ID);
+    assert.equal(ultra.buckets[0]?.remainingFraction, 0.71);
+
+    // Routing pool matching must ignore the Ultra monthly group.
+    assert.equal(groupForPool(merged, "gemini")?.name, "Gemini Models");
+    assert.equal(groupForPool(merged, "third-party")?.name, "Claude and GPT models");
   });
 });

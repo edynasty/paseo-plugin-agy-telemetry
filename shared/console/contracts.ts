@@ -187,6 +187,23 @@ export function resolveWeeklyBucketPoolKey(groupName: string, bucketId: string):
   return weeklyPoolKey(`${groupName} ${bucketId}`) ?? (groupName || bucketId);
 }
 
+export const OMP_ULTRA_GROUP_NAME = "Oh My Pi · Monthly allowance";
+export const OMP_ULTRA_BUCKET_ID = "omp-ultra-monthly";
+
+export function isUltraMonthlyGroup(group: Pick<QuotaGroup, "name" | "buckets">): boolean {
+  return (
+    group.buckets.some((bucket) => bucket.id === OMP_ULTRA_BUCKET_ID) ||
+    /oh my pi|monthly allowance/i.test(group.name)
+  );
+}
+
+export function ultraMonthlyGroup(
+  groups: readonly QuotaGroup[] | null | undefined,
+): QuotaGroup | null {
+  if (!groups?.length) return null;
+  return groups.find((group) => isUltraMonthlyGroup(group)) ?? null;
+}
+
 /**
  * Picks the primary QuotaGroup matching a model pool (`gemini`, `argon`, or `third-party`).
  * Shared between server routing and client UI so previews and enforcement never diverge.
@@ -195,25 +212,26 @@ export function groupForPool(
   groups: readonly QuotaGroup[] | null | undefined,
   pool: ModelQuotaPool,
 ): QuotaGroup | null {
-  if (!groups?.length) return null;
+  const routingGroups = groups?.filter((group) => !isUltraMonthlyGroup(group));
+  if (!routingGroups?.length) return null;
   if (pool === "third-party") {
     return (
-      groups.find((group) => /claude|gpt|3p|third/i.test(group.name)) ??
-      groups.find((group) => !/gemini|argon/i.test(group.name)) ??
+      routingGroups.find((group) => /claude|gpt|3p|third/i.test(group.name)) ??
+      routingGroups.find((group) => !/gemini|argon/i.test(group.name)) ??
       null
     );
   }
   if (pool === "argon") {
     return (
-      groups.find((group) => /argon/i.test(group.name)) ??
-      groups.find((group) => /gemini/i.test(group.name)) ??
-      groups.find((group) => !/claude|gpt|3p|third/i.test(group.name)) ??
+      routingGroups.find((group) => /argon/i.test(group.name)) ??
+      routingGroups.find((group) => /gemini/i.test(group.name)) ??
+      routingGroups.find((group) => !/claude|gpt|3p|third/i.test(group.name)) ??
       null
     );
   }
   return (
-    groups.find((group) => /gemini/i.test(group.name) && !/argon/i.test(group.name)) ??
-    groups.find((group) => !/claude|gpt|3p|third|argon/i.test(group.name)) ??
+    routingGroups.find((group) => /gemini/i.test(group.name) && !/argon/i.test(group.name)) ??
+    routingGroups.find((group) => !/claude|gpt|3p|third|argon/i.test(group.name)) ??
     null
   );
 }

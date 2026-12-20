@@ -34,6 +34,11 @@ import {
 } from "./agy";
 import { AccountHistory } from "./accountHistory";
 import { ActiveEmailReader, normalizeEmail } from "./activeEmail";
+import {
+  isUltraPlan,
+  mergeUltraAllowanceQuota,
+  refreshOmpUltraQuota,
+} from "./ompUltraQuota";
 import { dataDir, displayPath, resolveAgy } from "./paths";
 import {
   deleteSignIn,
@@ -1111,6 +1116,12 @@ export class AccountService {
       if (!current()) return;
       if (this.runtime.get(accountId) !== nextStatus) return;
       apply({ ...nextStatus, plan, planCheckedAt, quotaEmail });
+      if (result.kind === "signed-in" && isUltraPlan(plan?.name)) {
+        void refreshOmpUltraQuota({
+          force: state.forcePlanRequested,
+          onUpdated: () => this.changed(),
+        });
+      }
       if (this.usageHistory && result.kind === "signed-in") {
         const quotaAt = Date.parse(nextStatus.checkedAt);
         if (quotaEmail) this.usageHistory.record(accountId, quotaEmail, probeStartedAt,
@@ -1187,7 +1198,10 @@ export class AccountService {
     const run = (async () => {
       await this.agy(true);
       const ids = orderedAccountIds(this.store.readonlyData()).filter((id) => !this.isUnsafeAccount(id));
-      await runPool(ids, REFRESH_CONCURRENCY, (id) => this.refreshOne(id, options));
+      await Promise.all([
+        runPool(ids, REFRESH_CONCURRENCY, (id) => this.refreshOne(id, options)),
+        refreshOmpUltraQuota({ force: true, onUpdated: () => this.changed() }),
+      ]);
     })();
     this.activeRefreshAll = run;
     this.changed();
@@ -1313,7 +1327,10 @@ export class AccountService {
         plan: systemDisplay.plan,
         statusDetail: system.statusDetail,
         checkedAt: systemDisplay.checkedAt,
-        quota: systemDisplay.quota,
+        quota: mergeUltraAllowanceQuota(systemDisplay.quota, {
+          plan: systemDisplay.plan,
+          email: systemDisplay.email,
+        }),
         createdAt: null,
         usable: true,
         fallbackEnabled: data.systemFallbackEnabled,
@@ -1336,7 +1353,10 @@ export class AccountService {
         plan: status.plan?.name ?? null,
         statusDetail: unsafeDetail ?? status.statusDetail,
         checkedAt: status.checkedAt,
-        quota: status.quota,
+        quota: mergeUltraAllowanceQuota(status.quota, {
+          plan: status.plan?.name ?? null,
+          email: status.status === "signed-out" ? null : account.email,
+        }),
         createdAt: account.createdAt,
         usable: unsafeDetail === null,
         fallbackEnabled: account.fallbackEnabled,
@@ -1383,6 +1403,9 @@ export class AccountService {
         : SYSTEM_ACCOUNT_ID;
 
     const accounts = this.cachedAccountsSnapshot();
+    if (accounts.some((account) => account.status === "signed-in" && isUltraPlan(account.plan))) {
+      void refreshOmpUltraQuota({ onUpdated: () => this.changed() });
+    }
 
     const resolvedDefaultAccountId =
       defaultAccountId === AUTO_ACCOUNT_ID

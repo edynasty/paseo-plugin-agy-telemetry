@@ -985,13 +985,20 @@ export function SessionStatsBottomTrigger({
   const splitTriggerOverrides =
     splitPosition === "right"
       ? {
-          borderTopLeftRadius: 0,
-          borderBottomLeftRadius: 0,
-          borderTopRightRadius: 7,
-          borderBottomRightRadius: 7,
-          paddingHorizontal: 7,
+          height: 24,
+          paddingVertical: 0,
+          paddingLeft: 8,
+          paddingRight: 9,
+          gap: 4,
+          borderRadius: 0,
         }
-      : {};
+      : {
+          height: 26,
+          paddingVertical: 0,
+          paddingHorizontal: 9,
+          gap: 5,
+          borderRadius: 999,
+        };
 
   return (
     <BottomPopover
@@ -1008,11 +1015,12 @@ export function SessionStatsBottomTrigger({
       triggerStyle={() => splitTriggerOverrides}
       trigger={() => (
         <>
-          <Icon name="Activity" size={14} color={colors.accent} />
+          <Icon name="Activity" size={13} color={colors.accent} />
           <Text
             numberOfLines={1}
             style={{
               fontSize: 12,
+              lineHeight: 16,
               fontWeight: "500",
               color: colors.foreground,
               ...TABULAR_NUMS,

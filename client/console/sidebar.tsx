@@ -11,13 +11,14 @@ import {
   AUTO_ACCOUNT_ID,
   refreshAccountsRpc,
   setDefaultAccountRpc,
+  ultraMonthlyGroup,
   type AccountSummary,
   type QuotaBucket,
   type QuotaGroup,
 } from "../../shared/console/contracts";
 import { percent, relative } from "./format";
 import { displayLabel, shortPlan } from "./labels";
-import { antigravityBrandMark, claudeStarburstMark } from "./logo";
+import { antigravityBrandMark, claudeStarburstMark, ompBrandMark } from "./logo";
 import { errorMessage, messages } from "./messages";
 import { insightsMessages } from "./insightsMessages";
 import { inlinePaceFits } from "./insights/pace";
@@ -32,6 +33,7 @@ const FONT_SIZE = 12;
 const ICON_SIZE = 14;
 const SIDEBAR_LOGO = { svg: antigravityBrandMark };
 const CLAUDE_LOGO = { svg: claudeStarburstMark };
+const OMP_LOGO = { svg: ompBrandMark };
 
 // Host PluginPopoverSurface is a raw canvas: 0px outer padding + 2px border, outer width clamped to [280, 420].
 const POPOVER_CHROME_X = 2;
@@ -186,12 +188,15 @@ function accountHasPace(account: AccountSummary, now: number): boolean {
   if (account.status !== "signed-in") return false;
   const gemini = groupForPool(account.quota, "gemini");
   const claude = groupForPool(account.quota, "third-party");
+  const ultra = ultraMonthlyGroup(account.quota);
   const groups = [gemini, claude && claude !== gemini ? claude : null].filter((g): g is QuotaGroup => Boolean(g));
-  return groups.some((group) =>
+  const hasStandardPace = groups.some((group) =>
     [bucketForWindow(group, "5h"), bucketForWindow(group, "weekly")].some(
       (bucket) => quotaPace(bucket, now) !== null,
     ),
   );
+  if (hasStandardPace) return true;
+  return Boolean(ultra && quotaPace(bucketForWindow(ultra, "monthly"), now) !== null);
 }
 
 function PopoverAccountRow({
@@ -239,6 +244,9 @@ function PopoverAccountRow({
       ? (claudeGroup?.buckets.find((b) => !b.disabled && b.remainingFraction !== null) ?? null)
       : null;
   const hasClaudeMeters = Boolean(claudeGroup && (claudeFiveHour || claudeWeekly || claudeFallback));
+  const ultraGroup = ultraMonthlyGroup(account.quota);
+  const ultraMonthly = bucketForWindow(ultraGroup, "monthly");
+  const hasUltraMonthly = Boolean(ultraGroup && ultraMonthly);
   const activeCooldowns = account.cooldowns.filter((entry) => Date.parse(entry.until) > now);
   const anyCooling = activeCooldowns.length > 0;
   const signedIn = account.status === "signed-in";
@@ -327,11 +335,11 @@ function PopoverAccountRow({
         ) : null}
       </View>
 
-      {signedIn && (group || hasClaudeMeters) ? (
+      {signedIn && (group || hasClaudeMeters || hasUltraMonthly) ? (
         <View style={{ gap: space.xs + 2 }}>
           {group ? (
             <View style={{ gap: 3 }}>
-              {hasClaudeMeters ? (
+              {hasClaudeMeters || hasUltraMonthly ? (
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                   <Icon icon={SIDEBAR_LOGO} size={11} color={colors.foregroundMuted} />
                   <Text style={{ fontSize: 10, fontWeight: "600", color: colors.foregroundMuted }}>Gemini</Text>
@@ -367,6 +375,19 @@ function PopoverAccountRow({
                   />
                 </View>
               ) : null}
+            </View>
+          ) : null}
+          {hasUltraMonthly ? (
+            <View style={{ gap: 3 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <Icon icon={OMP_LOGO} size={11} color={colors.foregroundMuted} />
+                <Text style={{ fontSize: 10, fontWeight: "600", color: colors.foregroundMuted }}>
+                  Oh My Pi · Monthly allowance
+                </Text>
+              </View>
+              <View style={{ flexDirection: "row", gap: space.md }}>
+                <PopoverMeter colors={colors} label="MO" bucket={ultraMonthly} now={now} locale={locale} />
+              </View>
             </View>
           ) : null}
         </View>
@@ -726,6 +747,9 @@ export function QuotaSidebarItem({ theme, layout, currentScreen, openScreen, ope
   );
   const hideClaudeFiveHour = claudeFiveHourDisabled && !claudeFiveHour && Boolean(claudeWeekly || !claudeWeeklyDisabled);
   const hideClaudeWeekly = claudeWeeklyDisabled && !claudeWeekly && Boolean(claudeFiveHour);
+  const ultraGroup = account?.quota ? ultraMonthlyGroup(account.quota) : null;
+  const ultraMonthly = bucketForWindow(ultraGroup, "monthly");
+  const showUltraRow = Boolean(ultraGroup && ultraMonthly && !ultraMonthly.disabled);
   const accountUnhealthy = Boolean(account && (!account.usable || account.status === "signed-out"));
   const active = currentScreen?.screenId === UNIFIED_SCREEN_ID;
   const describe = (bucket: QuotaBucket | null, disabled: boolean) =>
@@ -794,6 +818,12 @@ export function QuotaSidebarItem({ theme, layout, currentScreen, openScreen, ope
                 locale={locale}
               />
             ) : null}
+          </View>
+        ) : null}
+        {showUltraRow ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+            <Icon icon={OMP_LOGO} size={ICON_SIZE} color={colors.foregroundMuted} />
+            <Meter colors={colors} label="MO" bucket={ultraMonthly} now={now} locale={locale} />
           </View>
         ) : null}
       </Pressable>
