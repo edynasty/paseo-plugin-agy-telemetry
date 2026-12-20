@@ -29,7 +29,7 @@ import type {
 import { formatCurrency, formatDurationZh, formatSpeed, formatTokens, type CurrencyCode, type TokenUnit } from "../shared/format";
 import { estimateCacheSavingsUsd, type PricingMode } from "../shared/pricing";
 import { applyPricingMode, readConversationDb } from "./database";
-import { getCliAppDataDir, getDesktopAppDataDir } from "./paths";
+import { getDesktopAppDataDir, listAllCliAppDataDirs } from "./paths";
 
 const DB_FILE_RE = /^[a-zA-Z0-9_-]+\.db$/;
 const SCAN_TTL_MS = 10_000;
@@ -98,9 +98,14 @@ function getCorpus(includeDesktopApp: boolean, forceRefresh = false): { corpus: 
   const startMs = Date.now();
   const byConvId = new Map<string, DiscoveredDb>();
 
-  const cliFiles = listDbFiles(join(getCliAppDataDir(), "conversations"), "cli");
-  for (const f of cliFiles) {
-    byConvId.set(f.conversationId, f);
+  for (const cliDir of listAllCliAppDataDirs()) {
+    const cliFiles = listDbFiles(join(cliDir, "conversations"), "cli");
+    for (const f of cliFiles) {
+      const existing = byConvId.get(f.conversationId);
+      if (!existing || f.mtimeMs > existing.mtimeMs) {
+        byConvId.set(f.conversationId, f);
+      }
+    }
   }
 
   let appFiles: DiscoveredDb[] = [];

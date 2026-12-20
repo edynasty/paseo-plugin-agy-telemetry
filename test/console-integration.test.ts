@@ -1,0 +1,290 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative, resolve } from "node:path";
+import { afterEach, describe, it } from "node:test";
+import ts from "typescript";
+import { stripSystemMessageNoise } from "../client/console/subagentNoise";
+import contributeServer from "../index.server";
+import { dataDir as consoleDataDir } from "../server/console/paths";
+import { AccountStore } from "../server/console/store";
+import { listAllCliAppDataDirs, locateConversationDb } from "../server/paths";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("antigravity-console integration", () => {
+  it("preserves antigravity-accounts plugin-data directory for zero-relogin migration", () => {
+    const prev = process.env.PASEO_HOME;
+    const fakeHome = makeTempDir("paseo-home-");
+    process.env.PASEO_HOME = fakeHome;
+    try {
+      assert.equal(consoleDataDir(), join(fakeHome, "plugin-data", "antigravity-accounts"));
+    } finally {
+      if (prev === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prev;
+    }
+  });
+
+  it("telemetry paths discover conversation DBs inside antigravity-accounts profiles", () => {
+    const prevPaseo = process.env.PASEO_HOME;
+    const prevCli = process.env.ANTIGRAVITY_CLI_DATA_DIR;
+    const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
+    const root = makeTempDir("agy-profiles-");
+    const fakePaseo = join(root, "paseo");
+    const fakeCli = join(root, "default-cli");
+    const fakeApp = join(root, "default-app");
+    const profileCli = join(
+      fakePaseo,
+      "plugin-data",
+      "antigravity-accounts",
+      "profiles",
+      "a12345678",
+      "home",
+      ".gemini",
+      "antigravity-cli",
+    );
+    mkdirSync(join(profileCli, "conversations"), { recursive: true });
+    const convId = "ec49188a-cfe0-4ed3-92b5-00cc2d1df88a";
+    const dbPath = join(profileCli, "conversations", `${convId}.db`);
+    writeFileSync(dbPath, "");
+
+    process.env.PASEO_HOME = fakePaseo;
+    process.env.ANTIGRAVITY_CLI_DATA_DIR = fakeCli;
+    process.env.ANTIGRAVITY_APP_DATA_DIR = fakeApp;
+    try {
+      const dirs = listAllCliAppDataDirs();
+      assert.ok(dirs.includes(profileCli));
+      const found = locateConversationDb(convId);
+      assert.ok(found);
+      assert.equal(found.dbPath, dbPath);
+      assert.equal(found.appDataDir, profileCli);
+      assert.equal(found.source, "cli");
+    } finally {
+      if (prevPaseo === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevPaseo;
+      if (prevCli === undefined) delete process.env.ANTIGRAVITY_CLI_DATA_DIR;
+      else process.env.ANTIGRAVITY_CLI_DATA_DIR = prevCli;
+      if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+      else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
+    }
+  });
+
+  it("AccountStore loads and updates persisted accounts.json cleanly", async () => {
+    const root = makeTempDir("agy-store-");
+    const file = join(root, "accounts.json");
+    const store = new AccountStore(() => file);
+    const initial = await store.load();
+    assert.equal(initial.defaultAccountId, "default");
+    assert.deepEqual(initial.accounts, []);
+
+    const createdId = store.newAccountId();
+    await store.update((draft) => {
+      draft.accounts.push({
+        id: createdId,
+        label: "Work",
+        createdAt: new Date().toISOString(),
+        email: "work@example.com",
+        credentialFiles: [],
+        unsafeDetail: null,
+        fallbackEnabled: true,
+        note: "primary",
+      });
+      draft.defaultAccountId = createdId;
+    });
+
+    const reloaded = new AccountStore(() => file);
+    const loaded = await reloaded.load();
+    assert.equal(loaded.defaultAccountId, createdId);
+    assert.equal(loaded.accounts.length, 1);
+    assert.equal(loaded.accounts[0]?.label, "Work");
+  });
+
+  it("stripSystemMessageNoise removes SessionStart hook blocks and preserves user prompt", () => {
+    const raw =
+      "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\nHook rules\n</SYSTEM_MESSAGE>\n\nInspect the server module.\n<SYSTEM_MESSAGE>\nExtra\n</SYSTEM_MESSAGE>";
+    assert.equal(stripSystemMessageNoise(raw), "Inspect the server module.");
+    assert.equal(stripSystemMessageNoise("<SYSTEM_MESSAGE>only system</SYSTEM_MESSAGE>"), "");
+    assert.equal(stripSystemMessageNoise("Plain task text"), "Plain task text");
+  });
+
+  it("server entrypoint registers telemetry + console handlers without RPC collisions", async () => {
+    const prevPaseo = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = makeTempDir("agy-server-wire-");
+    try {
+      const rpcNames = new Set<string>();
+      const duplicateRpcs: string[] = [];
+      const hookNames: string[] = [];
+      let usageSources = 0;
+      let settingsRegistered = 0;
+
+      const fakeServer = {
+        registerSettings() {
+          settingsRegistered += 1;
+          return {
+            read: async () => ({ status: "ready", values: { includeDesktopApp: true, pricingMode: "promo" } }),
+            subscribe: () => () => {},
+          };
+        },
+        handle(contract: { name: string }) {
+          if (rpcNames.has(contract.name)) duplicateRpcs.push(contract.name);
+          rpcNames.add(contract.name);
+          return () => {};
+        },
+        addHook(name: string) {
+          hookNames.push(name);
+          return () => {};
+        },
+        registerUsageSource() {
+          usageSources += 1;
+          return () => {};
+        },
+      };
+
+      const stop = contributeServer(fakeServer as never);
+      assert.deepEqual(duplicateRpcs, []);
+      assert.equal(settingsRegistered, 1);
+      assert.equal(usageSources, 1);
+      assert.ok(rpcNames.has("agy-telemetry.session-batch"));
+      assert.ok(rpcNames.has("agy-telemetry.dashboard-summary"));
+      assert.ok(rpcNames.has("accounts.list"));
+      assert.ok(rpcNames.has("subagents.list"));
+      assert.ok(rpcNames.has("artifacts.list"));
+      assert.ok(rpcNames.has("orchestrator.get"));
+      assert.ok(hookNames.includes("agent.create.before"));
+      assert.ok(hookNames.includes("agent.open.before"));
+      assert.ok(hookNames.includes("agent.turn.before"));
+      assert.ok(hookNames.includes("agent.turn.after"));
+      await stop();
+    } finally {
+      if (prevPaseo === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevPaseo;
+    }
+  });
+
+  it("client entrypoints register distinct contribution IDs with no collisions", () => {
+    const files = [resolve("index.client.tsx"), resolve("client/console/register.tsx")];
+    const methods = new Set([
+      "addScreen",
+      "addSettingsScreen",
+      "addSidebarHeaderItem",
+      "addSidebarFooterItem",
+      "addWorkspaceRowBadgeItem",
+      "addCommandCenterItem",
+      "addSlashCommand",
+      "addComposerItem",
+      "addAgentPanel",
+      "addTimelineTransformer",
+    ]);
+    const seen = new Map<string, Set<string>>();
+    const duplicates: string[] = [];
+
+    for (const file of files) {
+      const sf = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+      function visit(node: ts.Node) {
+        if (
+          ts.isCallExpression(node) &&
+          ts.isPropertyAccessExpression(node.expression) &&
+          methods.has(node.expression.name.text) &&
+          node.arguments.length > 0 &&
+          ts.isObjectLiteralExpression(node.arguments[0])
+        ) {
+          const method = node.expression.name.text;
+          const keyName = method === "addSlashCommand" ? "name" : "id";
+          for (const prop of node.arguments[0].properties) {
+            if (ts.isPropertyAssignment(prop) && prop.name.getText(sf) === keyName) {
+              const id = prop.initializer.getText(sf).replace(/^['"]|['"]$/g, "");
+              let set = seen.get(method);
+              if (!set) {
+                set = new Set();
+                seen.set(method, set);
+              }
+              if (set.has(id)) duplicates.push(`${method}:${id}`);
+              set.add(id);
+            }
+          }
+        }
+        ts.forEachChild(node, visit);
+      }
+      visit(sf);
+    }
+
+    assert.deepEqual(duplicates, []);
+    assert.deepEqual([...(seen.get("addScreen") ?? [])].sort(), ["accounts", "dashboard"]);
+    assert.deepEqual([...(seen.get("addSettingsScreen") ?? [])].sort(), ["accounts", "telemetry-settings"]);
+    assert.deepEqual([...(seen.get("addSlashCommand") ?? [])].sort(), ["telemetry"]);
+    assert.deepEqual([...(seen.get("addComposerItem") ?? [])].sort(), ["account", "context", "speed"]);
+    assert.deepEqual([...(seen.get("addAgentPanel") ?? [])].sort(), ["ARTIFACTS_PANEL_ID", "SUBAGENT_PANEL_ID"]);
+  });
+
+  it("client/console passes strict React Native / runtime boundary AST audit", () => {
+    const clientRoot = resolve("client/console");
+    const globals = new Set(["window", "document", "localStorage", "navigator"]);
+    const violations: string[] = [];
+
+    function walkFiles(dir: string): string[] {
+      const out: string[] = [];
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) out.push(...walkFiles(full));
+        else if (/\.tsx?$/.test(entry.name)) out.push(full);
+      }
+      return out;
+    }
+
+    const sources = walkFiles(clientRoot);
+    const program = ts.createProgram(sources, {
+      noLib: true,
+      noResolve: true,
+      types: [],
+      jsx: ts.JsxEmit.Preserve,
+    });
+    const checker = program.getTypeChecker();
+
+    for (const source of sources) {
+      const rel = relative(clientRoot, source);
+      const sf = program.getSourceFile(source)!;
+      for (const stmt of sf.statements) {
+        if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+          const spec = stmt.moduleSpecifier.text;
+          if (spec.startsWith("node:") || /(^|\/)server(\/|$)/.test(spec)) {
+            violations.push(`${rel}: forbidden import ${spec}`);
+          }
+        }
+      }
+      function visit(node: ts.Node) {
+        if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+          if (/^[a-z]/.test(node.tagName.getText(sf))) {
+            violations.push(`${rel}: intrinsic JSX <${node.tagName.getText(sf)}>`);
+          }
+        } else if (ts.isIdentifier(node)) {
+          const isProp = ts.isPropertyAccessExpression(node.parent) && node.parent.name === node;
+          const isField = ts.isPropertyAssignment(node.parent) && node.parent.name === node;
+          const isLocal = checker.getSymbolAtLocation(node)?.declarations?.some((d) => d.getSourceFile() === sf);
+          if (globals.has(node.text) && !isProp && !isField && !isLocal) {
+            violations.push(`${rel}: browser global ${node.text}`);
+          }
+          if (node.text === "className" || node.text === "onClick") {
+            violations.push(`${rel}: web prop ${node.text}`);
+          }
+        }
+        ts.forEachChild(node, visit);
+      }
+      visit(sf);
+    }
+
+    assert.deepEqual(violations, []);
+  });
+});

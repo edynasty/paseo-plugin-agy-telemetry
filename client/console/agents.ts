@@ -1,0 +1,844 @@
+import type {
+  PluginButton,
+  PluginButtonContentProps,
+  PluginButtonRegistration,
+  PluginClientContext,
+  PluginText,
+} from "@getpaseo/plugin/client";
+import { useToast, type ToastApi } from "@getpaseo/plugin/client/ui";
+import { useEffect, type ComponentType } from "react";
+import {
+  SYSTEM_ACCOUNT_ID,
+  accountIdFromMetadata,
+  agentTasksRpc,
+  cancelPendingSwitchRpc,
+  contextUsageRpc,
+  isAntigravityProvider,
+  isUnsupportedBackgroundFilterError,
+  listAccountsRpc,
+  pendingAccountIdFromMetadata,
+  pendingQuestionsRpc,
+  subagentCountsRpc,
+  switchAgentAccountRpc,
+  type AccountsState,
+  type AccountSummary,
+  type PendingQuestionInfo,
+} from "../../shared/console/contracts";
+import { contextStore } from "./context";
+import { openAccountsScreen } from "./bottom/navigation";
+import { displayLabel } from "./labels";
+import { errorMessage, messages } from "./messages";
+import { compactQuotaSummary } from "./quota";
+import { TasksPopover, countSteps, tasksStore } from "./tools";
+import { subscribeAccountRevisions } from "./useAccounts";
+
+type AgentRow = {
+  id: string;
+  workspaceId?: string | null;
+  archivedAt?: unknown;
+  persistence?: unknown;
+  metadata?: Readonly<Record<string, unknown>> | null;
+  provider: string;
+  model?: string | null;
+  title?: string | null;
+  status: string;
+};
+
+export interface ObservedAgent {
+  id: string;
+  sessionKey: string | null;
+  workspace: string | null;
+  account: string;
+  pendingAccount: string | null;
+  running: boolean;
+  model: string | null;
+  title: string | null;
+}
+
+// Keep UUID precedence aligned with conversationIdFrom in server/context.ts.
+function persistenceSessionKey(persistence: unknown): string | null {
+  const record = persistence as Record<string, unknown> | null;
+  if (!record || typeof record !== "object") return typeof persistence === "string" ? persistence.trim() || null : null;
+  const meta = record.metadata as Record<string, unknown> | undefined;
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const candidates: unknown[] = [];
+  function addProvider(handle: unknown) {
+    const data = (handle as { data?: Record<string, unknown> } | null)?.data;
+    candidates.push(data?.sessionId, data?.conversationId);
+  }
+  addProvider(meta?.pluginProviderPersistence);
+  for (const handle of [record.sessionId, record.nativeHandle]) {
+    if (typeof handle === "string" && handle.startsWith("plugin:")) {
+      try { addProvider(JSON.parse(handle.slice(7))); } catch { /* Try the legacy fields. */ }
+    }
+  }
+  candidates.push(record.conversationId, record.nativeHandle, record.sessionId,
+    meta?.conversationId, meta?.nativeHandle, meta?.sessionId);
+  const strings = candidates.filter((value): value is string => typeof value === "string");
+  return strings.find(value => uuid.test(value)) ?? strings.map(value => value.trim()).find(Boolean) ?? null;
+}
+
+type Counts = ReadonlyMap<string, number>;
+type WorkspaceSubagents = ReadonlyMap<string, number>;
+export interface WorkspacePendingQuestionSummary {
+  count: number;
+  firstAgentId: string;
+  question: string;
+}
+type WorkspacePendingQuestions = ReadonlyMap<string, WorkspacePendingQuestionSummary>;
+type Timer = ReturnType<typeof setTimeout>;
+
+const CONTEXT_POLL_MS = 5000;
+const IDLE_POLL_MS = 30_000;
+const POLL_BATCH_SIZE = 100;
+
+function chunk<T>(items: readonly T[], size: number): T[][] {
+  const result: T[][] = [];
+  for (let index = 0; index < items.length; index += size) {
+    result.push(items.slice(index, index + size));
+  }
+  return result;
+}
+
+export function observeAgents(
+  client: PluginClientContext,
+  SubagentsPopover: ComponentType<PluginButtonContentProps>,
+) {
+  const lifetime = new AbortController();
+  const agents = new Map<string, ObservedAgent>();
+  const subagentPills = new Map<string, PluginButtonRegistration<PluginText>>();
+  const tasksPills = new Map<string, PluginButtonRegistration<PluginText>>();
+  const subagentPillSigs = new Map<string, string>();
+  const tasksPillSigs = new Map<string, string>();
+  const subagentCounts = new Map<string, { total: number; running: number }>();
+  const pendingQuestionsByAgent = new Map<string, PendingQuestionInfo>();
+  const scheduledSwitches = new Map<string, string>();
+  const lastPolledAt = new Map<string, number>();
+  const sessionGen = new Map<string, number>();
+  const seenRecoveries = new Set<string>();
+  const lastRecoveryToastByAccount = new Map<string, number>();
+  let stopped = false;
+  let seededRecoveries = false;
+  const listeners = new Set<() => void>();
+  const presenters = new Map<symbol, ToastApi>();
+  let pendingNotice: string | undefined;
+  let counts: Counts | null = null;
+  let memberSnapshot: readonly ObservedAgent[] = [];
+  let workspaceSubagents: WorkspaceSubagents = new Map();
+  let workspacePendingQuestions: WorkspacePendingQuestions = new Map();
+  let accounts: AccountsState | undefined;
+
+  // Commands have no toast API of their own; mounted plugin surfaces lend theirs.
+  function notify(message: string) {
+    if (lifetime.signal.aborted) return;
+    const presenter = presenters.values().next().value;
+    if (presenter) presenter.show(message, { durationMs: 5000 });
+    else pendingNotice = message;
+  }
+
+  function useNotifications() {
+    const toast = useToast();
+    useEffect(() => {
+      const key = Symbol();
+      presenters.set(key, toast);
+      if (pendingNotice) {
+        notify(pendingNotice);
+        pendingNotice = undefined;
+      }
+      return () => {
+        presenters.delete(key);
+      };
+    }, [toast]);
+  }
+
+  const nameOf = (label: string, kind?: AccountSummary["kind"]) =>
+    displayLabel(label, (key) => client.i18n.t(messages, key), kind);
+
+  const accountNameOf = (accountId: string, list: readonly AccountSummary[]) => {
+    const found = list.find((account) => account.id === accountId);
+    if (found) return nameOf(found.label, found.kind);
+    return accountId === SYSTEM_ACCOUNT_ID ? client.i18n.t(messages, "systemName") : accountId;
+  };
+
+  function emit() {
+    listeners.forEach((listener) => listener());
+  }
+
+  function publishWorkspaceSubagents(shouldEmit = true) {
+    const next = new Map<string, number>();
+    const nextPending = new Map<string, WorkspacePendingQuestionSummary>();
+    for (const agent of agents.values()) {
+      if (!agent.workspace) continue;
+      const running = subagentCounts.get(agent.id)?.running ?? 0;
+      if (running > 0) next.set(agent.workspace, (next.get(agent.workspace) ?? 0) + running);
+      // A running agent with an open question is waiting on Paseo's own question card, which the
+      // host already flags; the badge is only for agy's chat fallback, where the turn has ended.
+      const pendingQ = agent.running ? undefined : pendingQuestionsByAgent.get(agent.id);
+      if (pendingQ) {
+        const prev = nextPending.get(agent.workspace);
+        if (prev) {
+          prev.count += 1;
+        } else {
+          nextPending.set(agent.workspace, {
+            count: 1,
+            firstAgentId: agent.id,
+            question: pendingQ.question,
+          });
+        }
+      }
+    }
+    const subagentsChanged =
+      workspaceSubagents.size !== next.size ||
+      ![...next].every(([ws, n]) => workspaceSubagents.get(ws) === n);
+    const questionsChanged =
+      workspacePendingQuestions.size !== nextPending.size ||
+      ![...nextPending].every(([ws, entry]) => {
+        const cur = workspacePendingQuestions.get(ws);
+        return cur?.count === entry.count && cur.firstAgentId === entry.firstAgentId && cur.question === entry.question;
+      });
+    if (!subagentsChanged && !questionsChanged) return;
+    if (subagentsChanged) workspaceSubagents = next;
+    if (questionsChanged) workspacePendingQuestions = nextPending;
+    if (shouldEmit) emit();
+  }
+
+  async function switchTo(agentId: string, account: AccountSummary, when: "now" | "after-turn") {
+    try {
+      const result = await client.rpc(switchAgentAccountRpc, { agentId, accountId: account.id, when });
+      if (result.result === "scheduled") scheduledSwitches.set(agentId, account.id);
+      else scheduledSwitches.delete(agentId);
+      emit();
+      notify(client.i18n.t(messages, result.result, { label: nameOf(result.accountLabel, account.kind) }));
+    } catch (reason) {
+      notify(errorMessage(reason));
+    }
+  }
+
+  async function cancelScheduledSwitch(agentId: string) {
+    try {
+      const result = await client.rpc(cancelPendingSwitchRpc, { agentId });
+      scheduledSwitches.delete(agentId);
+      const tracked = agents.get(agentId);
+      if (tracked) {
+        tracked.pendingAccount = null;
+      }
+      emit();
+      if (result.cancelled) {
+        notify(client.i18n.t(messages, "pendingSwitchCancelled"));
+      }
+    } catch (reason) {
+      notify(errorMessage(reason));
+    }
+  }
+
+  // ---- Subagent pill ------------------------------------------------------------------------
+
+  function renderSubagentPill(agent: ObservedAgent) {
+    const count = subagentCounts.get(agent.id);
+    if (!agent.workspace || !count?.total) {
+      subagentPills.get(agent.id)?.remove();
+      subagentPills.delete(agent.id);
+      subagentPillSigs.delete(agent.id);
+      return;
+    }
+    const sig = `${agent.workspace}|${count.running}|${count.total}`;
+    const pill = subagentPills.get(agent.id);
+    if (pill && subagentPillSigs.get(agent.id) === sig) return;
+    subagentPillSigs.set(agent.id, sig);
+    const label = count.running
+      ? messages.message("subagents.pillLabel", { running: count.running, total: count.total })
+      : messages.message("subagents.pillLabelIdle", { total: count.total });
+    if (pill) {
+      pill.update({ label });
+      return;
+    }
+    const workspace = agent.workspace;
+    subagentPills.set(
+      agent.id,
+      client.addComposerPill({
+        id: "subagents",
+        agentId: agent.id,
+        workspaceId: workspace,
+        button: {
+          icon: "Bot",
+          title: messages.message("subagents.pill"),
+          label,
+          behavior: { kind: "popover", Content: SubagentsPopover },
+        },
+      }),
+    );
+  }
+
+  // ---- Tasks pill ---------------------------------------------------------------------------
+
+  function renderTasksPill(agent: ObservedAgent) {
+    const snapshot = tasksStore.get(agent.id);
+    const steps = snapshot?.steps;
+    if (!agent.workspace || !steps?.length) {
+      tasksPills.get(agent.id)?.remove();
+      tasksPills.delete(agent.id);
+      tasksPillSigs.delete(agent.id);
+      return;
+    }
+    const { done, total } = countSteps(steps);
+    const sig = `${agent.workspace}|${done}/${total}`;
+    const pill = tasksPills.get(agent.id);
+    if (pill && tasksPillSigs.get(agent.id) === sig) return;
+    tasksPillSigs.set(agent.id, sig);
+    const label = `${done}/${total}`;
+    if (pill) {
+      pill.update({ label });
+      return;
+    }
+    tasksPills.set(
+      agent.id,
+      client.addComposerPill({
+        id: "tasks",
+        agentId: agent.id,
+        workspaceId: agent.workspace,
+        button: {
+          icon: "ListChecks",
+          title: messages.message("tasks.title"),
+          label,
+          behavior: { kind: "popover", Content: TasksPopover },
+        },
+      }),
+    );
+  }
+
+  const pendingTaskAgents = new Set<string>();
+  const readingTasks = new Map<string, number>();
+  const confirmAfterSwitch = new Set<string>();
+  async function refreshTasks(ids: Iterable<string>) {
+    for (const batch of chunk([...new Set(ids)], POLL_BATCH_SIZE)) {
+      if (lifetime.signal.aborted) return;
+      const startGen = new Map<string, number>();
+      for (const id of batch) {
+        if (!agents.has(id)) continue;
+        const gen = sessionGen.get(id) ?? 0;
+        if (readingTasks.get(id) === gen) {
+          pendingTaskAgents.add(id);
+        } else {
+          readingTasks.set(id, gen);
+          startGen.set(id, gen);
+          pendingTaskAgents.delete(id);
+        }
+      }
+      if (!startGen.size) continue;
+      const agentIds = [...startGen.keys()];
+      const response = await client.rpc(agentTasksRpc, { agentIds }).catch(() => null);
+      if (lifetime.signal.aborted) return;
+      const retry: string[] = [];
+      for (const [id, gen] of startGen) {
+        if (readingTasks.get(id) !== gen) continue;
+        readingTasks.delete(id);
+        const agent = agents.get(id);
+        if (!agent || (sessionGen.get(id) ?? 0) !== gen) continue;
+        const snapshot = response?.tasks[id];
+        if (snapshot !== undefined && !response?.unavailable?.includes(id)) {
+          // The first RPC may join a host refresh already in flight at the switch.
+          // Confirm a nonempty result once that shared refresh has completed.
+          if (confirmAfterSwitch.delete(id) && snapshot !== null) {
+            pendingTaskAgents.add(id);
+          } else {
+            const previous = tasksStore.get(id);
+            tasksStore.set(id, snapshot);
+            if (previous !== tasksStore.get(id)) renderTasksPill(agent);
+          }
+        }
+        if (pendingTaskAgents.delete(id)) retry.push(id);
+      }
+      if (retry.length) void refreshTasks(retry);
+    }
+  }
+
+  let tasksTimer: Timer | undefined;
+  function syncTasksSoon() {
+    if (tasksTimer !== undefined || lifetime.signal.aborted) return;
+    tasksTimer = setTimeout(() => {
+      tasksTimer = undefined;
+      // Only fan out to active running agents first so an update_steps call doesn't re-read every idle agent.
+      const runningIds = [...agents.values()]
+        .filter((agent) => agent.workspace && agent.running)
+        .map((agent) => agent.id);
+      const targets =
+        runningIds.length > 0
+          ? runningIds
+          : [...agents.values()].filter((agent) => agent.workspace).map((agent) => agent.id);
+      if (targets.length > 0) void refreshTasks(targets);
+    }, 400);
+  }
+
+  let polling = false;
+  async function pollContext(forceAll = false) {
+    const now = Date.now();
+    const due: string[] = [];
+    for (const agent of agents.values()) {
+      if (!agent.workspace) continue;
+      const prev = lastPolledAt.get(agent.id) ?? 0;
+      const hasRunningSubagents = (subagentCounts.get(agent.id)?.running ?? 0) > 0;
+      const hasPendingQuestion = pendingQuestionsByAgent.has(agent.id);
+      if (forceAll || agent.running || hasRunningSubagents || hasPendingQuestion || prev === 0 || now - prev >= IDLE_POLL_MS) {
+        due.push(agent.id);
+      }
+    }
+    if (polling || lifetime.signal.aborted || due.length === 0) return;
+    void refreshTasks(due);
+    polling = true;
+    try {
+      for (const batch of chunk(due, POLL_BATCH_SIZE)) {
+        if (lifetime.signal.aborted) break;
+        const startGen = new Map(batch.map(id => [id, sessionGen.get(id) ?? 0]));
+        const [contextRes, subagentRes, pendingRes] = await Promise.all([
+          client.rpc(contextUsageRpc, { agentIds: batch }),
+          client.rpc(subagentCountsRpc, { agentIds: batch }).catch(() => null),
+          client.rpc(pendingQuestionsRpc, { agentIds: batch }).catch(() => null),
+        ]);
+        if (lifetime.signal.aborted) break;
+        const nativeSet = new Set(contextRes.native);
+        for (const id of batch) {
+          // Guard against writing back to agents that were archived or removed while the RPC was in flight.
+          const agent = agents.get(id);
+          if (!agent || (sessionGen.get(id) ?? 0) !== startGen.get(id)) continue;
+          lastPolledAt.set(id, Date.now());
+          const nextNative = nativeSet.has(id);
+          const nextUsage = contextRes.usage[id] ?? null;
+          contextStore.set(id, nextUsage, nextNative);
+
+          // Only overwrite subagent counts when the RPC succeeded, avoiding flicker on transient failures.
+          let subagentChanged = false;
+          if (subagentRes) {
+            const prevCount = subagentCounts.get(id);
+            const found = subagentRes.counts[id];
+            if (found) {
+              if (!prevCount || prevCount.total !== found.total || prevCount.running !== found.running) {
+                subagentCounts.set(id, found);
+                subagentChanged = true;
+              }
+            } else if (prevCount) {
+              subagentCounts.delete(id);
+              subagentChanged = true;
+            }
+          }
+          if (pendingRes) {
+            const pendingInfo = pendingRes.pending[id];
+            if (pendingInfo) pendingQuestionsByAgent.set(id, pendingInfo);
+            else pendingQuestionsByAgent.delete(id);
+          }
+          if (subagentChanged) {
+            renderSubagentPill(agent);
+          }
+        }
+      }
+      publishWorkspaceSubagents();
+    } catch (error) {
+      if (!lifetime.signal.aborted) console.warn("[antigravity-accounts] context refresh failed", error);
+    } finally {
+      polling = false;
+    }
+  }
+
+  let soon: Timer | undefined;
+  function pollSoon() {
+    clearTimeout(soon);
+    soon = setTimeout(() => void pollContext(), 800);
+  }
+  const contextTimer = setInterval(() => void pollContext(), CONTEXT_POLL_MS);
+
+  // ---- Accounts -----------------------------------------------------------------------------
+
+  function applyAccounts(next: AccountsState) {
+    if (lifetime.signal.aborted || (accounts && accounts.revision > next.revision)) return;
+    accounts = next;
+    let switchesChanged = false;
+    for (const [agentId, targetId] of scheduledSwitches.entries()) {
+      const target = next.accounts.find((entry) => entry.id === targetId);
+      if (!target || !target.usable || target.status === "signed-out") {
+        scheduledSwitches.delete(agentId);
+        switchesChanged = true;
+      }
+    }
+    const recoveries = next.recentRecoveries ?? [];
+    if (!seededRecoveries) {
+      seededRecoveries = true;
+      for (const item of recoveries) seenRecoveries.add(`${item.accountId}:${item.pool}:${item.recoveredAt}`);
+    } else {
+      for (const item of recoveries) {
+        const key = `${item.accountId}:${item.pool}:${item.recoveredAt}`;
+        if (seenRecoveries.has(key)) continue;
+        seenRecoveries.add(key);
+        // Deduplicate paired Gemini/Argon group recoveries on the same account within 60 seconds
+        // without suppressing an independent pool recovery (e.g. Claude/GPT).
+        const nowMs = Date.now();
+        const dedupeKey = `${item.accountId}:${item.pool === "argon" ? "gemini" : item.pool}`;
+        const prevToast = lastRecoveryToastByAccount.get(dedupeKey) ?? 0;
+        if (nowMs - prevToast < 60_000) continue;
+        lastRecoveryToastByAccount.set(dedupeKey, nowMs);
+        const account = next.accounts.find((entry) => entry.id === item.accountId);
+        notify(
+          client.i18n.t(messages, "quotaRecovered", {
+            label: nameOf(item.label, account?.kind),
+            pool: client.i18n.t(messages, `cooldownPool.${item.pool}`),
+          }),
+        );
+      }
+    }
+    if (switchesChanged) emit();
+  }
+
+  let retry: Timer | undefined;
+  async function readAccounts() {
+    try {
+      applyAccounts(await client.rpc(listAccountsRpc, {}));
+    } catch (error) {
+      if (lifetime.signal.aborted) return;
+      console.warn("[antigravity-accounts] account list unavailable", error);
+      clearTimeout(retry);
+      retry = setTimeout(readAccounts, 5000);
+    }
+  }
+
+  const stopAccountWatch = subscribeAccountRevisions(client, (revision) => {
+    if (lifetime.signal.aborted) return;
+    if (revision > (accounts?.revision ?? -1)) void readAccounts();
+  });
+  void readAccounts();
+
+  // ---- Agents -------------------------------------------------------------------------------
+
+  function publishAgents() {
+    const nextCounts = new Map<string, number>();
+    const nextMembers: ObservedAgent[] = [];
+    for (const member of agents.values()) {
+      nextMembers.push(member);
+      nextCounts.set(member.account, (nextCounts.get(member.account) ?? 0) + 1);
+    }
+    const sameCounts =
+      counts !== null &&
+      counts.size === nextCounts.size &&
+      [...nextCounts].every(([accountId, count]) => counts!.get(accountId) === count);
+    if (!sameCounts) counts = nextCounts;
+    memberSnapshot = nextMembers;
+    publishWorkspaceSubagents(false);
+    emit();
+  }
+
+  function remove(id: string): boolean {
+    const had = agents.delete(id);
+    if (had) sessionGen.set(id, (sessionGen.get(id) ?? 0) + 1);
+    confirmAfterSwitch.delete(id);
+    pendingTaskAgents.delete(id);
+    subagentPills.get(id)?.remove();
+    subagentPills.delete(id);
+    subagentPillSigs.delete(id);
+    tasksPills.get(id)?.remove();
+    tasksPills.delete(id);
+    tasksPillSigs.delete(id);
+    subagentCounts.delete(id);
+    pendingQuestionsByAgent.delete(id);
+    scheduledSwitches.delete(id);
+    lastPolledAt.delete(id);
+    contextStore.delete(id);
+    tasksStore.delete(id);
+    return had;
+  }
+
+  function upsert(row: AgentRow): boolean {
+    if (row.archivedAt || !isAntigravityProvider(row.provider)) return remove(row.id);
+    const member: ObservedAgent = {
+      id: row.id,
+      sessionKey: persistenceSessionKey(row.persistence),
+      workspace: row.workspaceId ?? null,
+      account: accountIdFromMetadata(row.metadata),
+      pendingAccount: pendingAccountIdFromMetadata(row.metadata),
+      running: row.status === "running" || row.status === "initializing",
+      model: row.model ?? null,
+      title: row.title ?? null,
+    };
+    const old = agents.get(row.id);
+    if ((old && old.account !== member.account) || (old?.pendingAccount && !member.pendingAccount)) {
+      scheduledSwitches.delete(row.id);
+    }
+    const sessionChanged = old !== undefined && old.sessionKey !== member.sessionKey;
+    // A status change usually means a turn started or ended: context changes then.
+    if (!old || sessionChanged || old.running !== member.running) {
+      lastPolledAt.delete(row.id);
+      pollSoon();
+    }
+    if (
+      old &&
+      !sessionChanged &&
+      old.workspace === member.workspace &&
+      old.account === member.account &&
+      old.pendingAccount === member.pendingAccount &&
+      old.running === member.running &&
+      old.model === member.model &&
+      old.title === member.title
+    ) {
+      return false;
+    }
+    if (old && old.workspace !== member.workspace) remove(row.id);
+    agents.set(row.id, member);
+    if (sessionChanged) {
+      sessionGen.set(row.id, (sessionGen.get(row.id) ?? 0) + 1);
+      confirmAfterSwitch.add(row.id);
+      tasksStore.delete(row.id);
+    }
+    renderTasksPill(member);
+    if (sessionChanged) void refreshTasks([row.id]);
+    renderSubagentPill(member);
+    return true;
+  }
+
+  let reconnect: Timer | undefined;
+  let observeDelayMs = 2000;
+  let activeUnsubscribe: (() => void) | null = null;
+  let activeRelease: (() => Promise<void>) | null = null;
+
+  function scheduleObserveReconnect() {
+    if (lifetime.signal.aborted || reconnect !== undefined) return;
+    const delay = observeDelayMs;
+    observeDelayMs = Math.min(15_000, Math.round(observeDelayMs * 1.8));
+    reconnect = setTimeout(() => {
+      reconnect = undefined;
+      void observe();
+    }, delay);
+  }
+
+  function detachAgentSubscription() {
+    const unsub = activeUnsubscribe;
+    const release = activeRelease;
+    activeUnsubscribe = null;
+    activeRelease = null;
+    unsub?.();
+    if (release) void release().catch(() => undefined);
+  }
+
+  async function subscribeToAgents() {
+    const options = { subscribe: {}, signal: lifetime.signal };
+    try {
+      const { subscription } = await client.paseo.agents.list({ ...options, filter: { includeBackground: true } });
+      return { subscription, includeBackground: true };
+    } catch (error) {
+      if (lifetime.signal.aborted || !isUnsupportedBackgroundFilterError(error)) throw error;
+      const { subscription } = await client.paseo.agents.list(options);
+      return { subscription, includeBackground: false };
+    }
+  }
+
+  async function observe() {
+    detachAgentSubscription();
+    try {
+      const { subscription, includeBackground } = await subscribeToAgents();
+      if (lifetime.signal.aborted) {
+        void subscription.release().catch(() => undefined);
+        return;
+      }
+      observeDelayMs = 2000;
+      let snapshotGen = 0;
+      let paging: { gen: number; touched: Set<string>; removed: Set<string> } | null = null;
+      const release = () => subscription.release();
+      activeRelease = release;
+      activeUnsubscribe = subscription.subscribe({
+        async snapshot({ entries, pageInfo }) {
+          if (lifetime.signal.aborted || activeRelease !== release) return;
+          observeDelayMs = 2000;
+          const gen = ++snapshotGen;
+          let changed = false;
+          const seenIds = new Set(entries.map(({ agent }) => agent.id));
+          for (const { agent } of entries) {
+            if (upsert(agent)) changed = true;
+          }
+          if (!pageInfo?.hasMore || !pageInfo.nextCursor) {
+            paging = null;
+            for (const id of agents.keys()) {
+              if (!seenIds.has(id) && remove(id)) changed = true;
+            }
+            if (changed || counts === null) publishAgents();
+            return;
+          }
+          const activePaging = { gen, touched: new Set<string>(), removed: new Set<string>() };
+          paging = activePaging;
+          if (changed || counts === null) publishAgents();
+          const current = () => snapshotGen === activePaging.gen && !lifetime.signal.aborted && activeRelease === release;
+          const seenCursors = new Set<string>();
+          let cursor = pageInfo.nextCursor;
+          let filtered = includeBackground;
+          try {
+            while (current()) {
+              if (seenCursors.has(cursor)) throw new Error("Repeated agent directory cursor");
+              seenCursors.add(cursor);
+              const options = { page: { limit: 200, cursor }, signal: lifetime.signal };
+              let page;
+              try {
+                page = await client.paseo.agents.list(filtered ? { ...options, filter: { includeBackground: true } } : options);
+              } catch (error) {
+                if (!current() || !filtered || !isUnsupportedBackgroundFilterError(error)) throw error;
+                filtered = false;
+                page = await client.paseo.agents.list(options);
+              }
+              if (!current()) return;
+              for (const { agent } of page.entries) {
+                seenIds.add(agent.id);
+                if (!activePaging.touched.has(agent.id) && !activePaging.removed.has(agent.id)) upsert(agent);
+              }
+              if (!page.pageInfo.hasMore) break;
+              if (!page.pageInfo.nextCursor) throw new Error("Missing agent directory cursor");
+              cursor = page.pageInfo.nextCursor;
+            }
+            if (!current()) return;
+            for (const id of agents.keys()) if (!seenIds.has(id) && !activePaging.touched.has(id)) remove(id);
+          } catch (error) {
+            if (!current()) return;
+            console.warn("[antigravity-accounts] agent directory pagination failed", error);
+          } finally {
+            if (paging === activePaging) {
+              paging = null;
+              if (current()) publishAgents();
+            }
+          }
+        },
+        update(message) {
+          if (lifetime.signal.aborted || activeRelease !== release || message.type !== "agent_update") return;
+          const update = message.payload;
+          let changed: boolean;
+          if (update.kind === "remove") {
+            paging?.removed.add(update.agentId);
+            paging?.touched.delete(update.agentId);
+            changed = remove(update.agentId);
+          } else {
+            paging?.touched.add(update.agent.id);
+            paging?.removed.delete(update.agent.id);
+            changed = upsert(update.agent);
+          }
+          if (changed) publishAgents();
+        },
+        error(error) {
+          if (lifetime.signal.aborted || activeRelease !== release) return;
+          console.warn("[antigravity-accounts] agent subscription dropped; reconnecting", error);
+          detachAgentSubscription();
+          scheduleObserveReconnect();
+        },
+      });
+    } catch (error) {
+      if (lifetime.signal.aborted) return;
+      console.warn("[antigravity-accounts] agent observation unavailable", error);
+      scheduleObserveReconnect();
+    }
+  }
+  void observe();
+
+  // ---- /account -----------------------------------------------------------------------------
+
+  const slashAccount = client.addSlashCommand({
+    name: "account",
+    context: "agent",
+    description: messages.message("slash"),
+    argumentHint: messages.message("hint"),
+    async onSubmit({ agent, args }) {
+      if (!isAntigravityProvider(agent.provider)) return notify(client.i18n.t(messages, "only"));
+      const state = await client.rpc(listAccountsRpc, {});
+      applyAccounts(state);
+      const list = state.accounts;
+      const current = accountIdFromMetadata(agent.metadata);
+      const input = args.trim().toLowerCase();
+      if (!input) {
+        return notify(
+          client.i18n.t(messages, "choices", {
+            label: accountNameOf(current, list),
+            list: list
+              .map((account, index) => {
+                const unavailable = !account.usable || account.status === "signed-out";
+                const quota = unavailable ? null : compactQuotaSummary(account, agent.model, client.i18n.locale);
+                const status = unavailable ? client.i18n.t(messages, `status.${account.status}`) : null;
+                const extras = [account.note, status, quota].filter(Boolean).join(" · ");
+                return `${index + 1}. ${nameOf(account.label, account.kind)}${extras ? ` (${extras})` : ""}`;
+              })
+              .join("\n"),
+          }),
+        );
+      }
+      const named = (account: AccountSummary) => nameOf(account.label, account.kind).toLowerCase();
+      let matches = list.filter((account) => named(account) === input || account.label.toLowerCase() === input);
+      if (/^\d+$/.test(input)) matches = list.slice(Number(input) - 1, Number(input));
+      else if (!matches.length) matches = list.filter((account) => named(account).startsWith(input));
+      if (matches.length !== 1) return notify(client.i18n.t(messages, matches.length ? "ambiguous" : "noMatch"));
+      const target = matches[0]!;
+      if (!target.usable || target.status === "signed-out") {
+        return notify(target.statusDetail || client.i18n.t(messages, "unusable"));
+      }
+      const busy = agent.status === "running" || agent.status === "initializing";
+      await switchTo(agent.id, target, busy ? "after-turn" : "now");
+    },
+  });
+
+  return {
+    useNotifications,
+    notify,
+    counts: () => counts,
+    members: () => memberSnapshot,
+    workspaceRunningSubagents: () => workspaceSubagents,
+    workspacePendingQuestions: () => workspacePendingQuestions,
+    pendingQuestionAgents: () =>
+      [...pendingQuestionsByAgent.entries()]
+        .map(([agentId, info]) => {
+          const agent = agents.get(agentId);
+          return agent && !agent.running
+            ? { agentId, workspaceId: agent.workspace, title: agent.title, info }
+            : null;
+        })
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== null),
+    activeConversationIds: () =>
+      [...new Set([...agents.values()].map((agent) => agent.sessionKey).filter((id): id is string => Boolean(id)))],
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    refreshContext: () => pollContext(true),
+    /** Debounced fast sync triggered when a timeline `update_steps` call completes. */
+    syncTasksSoon,
+    switchTo,
+    cancelScheduledSwitch,
+    scheduledSwitchFor: (agentId: string) => scheduledSwitches.get(agentId) ?? null,
+    openAccountsScreen: (conversationId?: string | null) => openAccountsScreen(client, conversationId),
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      lifetime.abort();
+      stopAccountWatch();
+      detachAgentSubscription();
+      clearTimeout(retry);
+      clearTimeout(reconnect);
+      clearTimeout(soon);
+      clearTimeout(tasksTimer);
+      pendingTaskAgents.clear();
+      confirmAfterSwitch.clear();
+      readingTasks.clear();
+      clearInterval(contextTimer);
+      slashAccount();
+      subagentPills.forEach((pill) => pill.remove());
+      tasksPills.forEach((pill) => pill.remove());
+      subagentPills.clear();
+      tasksPills.clear();
+      subagentPillSigs.clear();
+      tasksPillSigs.clear();
+      subagentCounts.clear();
+      pendingQuestionsByAgent.clear();
+      scheduledSwitches.clear();
+      lastPolledAt.clear();
+      sessionGen.clear();
+      seenRecoveries.clear();
+      lastRecoveryToastByAccount.clear();
+      agents.clear();
+      listeners.clear();
+      presenters.clear();
+      contextStore.clear();
+      tasksStore.clear();
+      pendingNotice = undefined;
+    },
+  };
+}
+
+export type AgentObservation = ReturnType<typeof observeAgents>;

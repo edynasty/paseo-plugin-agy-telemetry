@@ -1,5 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { clearAllAdapterCaches, recordTurnEnd, recordTurnStart } from "./server/adapters";
+import { registerAntigravityConsoleServer } from "./server/console/register";
 import {
   clearDashboardCache,
   exportDashboardMarkdown,
@@ -69,7 +70,9 @@ export default function contribute(server: PluginServerContext) {
     recordTurnEnd(payload.agent.id, Date.now(), payload.outcome.kind === "failed");
   });
 
-  return () => {
+  const stopConsoleServer = registerAntigravityConsoleServer(server);
+
+  return async () => {
     removeTurnBefore();
     removeTurnAfter();
     removeSettingsSub();
@@ -77,5 +80,6 @@ export default function contribute(server: PluginServerContext) {
     clearDatabaseCache();
     clearTranscriptCache();
     clearAllAdapterCaches();
+    await stopConsoleServer();
   };
 }

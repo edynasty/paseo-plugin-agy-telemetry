@@ -1,6 +1,7 @@
 import type { PluginClientContext, PluginScreenProps, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { observeAgents } from "./client/agents";
+import { registerAntigravityConsoleClient } from "./client/console/register";
 import { DashboardScreen } from "./client/dashboard-screen";
 import { ContextBreakdownPopover, createSessionStatsPopover } from "./client/session-popover";
 import { TelemetrySettingsScreen } from "./client/settings-screen";
@@ -84,6 +85,8 @@ export default function contribute(client: PluginClientContext) {
       ContextBreakdownPopover,
     }),
   );
+
+  cleanups.push(registerAntigravityConsoleClient(client));
 
   return () => {
     for (const cleanup of cleanups.splice(0)) {
