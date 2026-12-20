@@ -14,6 +14,7 @@ import {
 } from "../client/unified-navigation";
 import contributeServer from "../index.server";
 import { buildSparklines } from "../shared/analytics-math";
+import { resolveActiveRate } from "../shared/pricing";
 import { dataDir as consoleDataDir } from "../server/console/paths";
 import { AccountStore } from "../server/console/store";
 import { listAllCliAppDataDirs, locateConversationDb } from "../server/paths";
@@ -368,5 +369,16 @@ describe("antigravity-console integration", () => {
     assert.equal(spark.cacheHitPct.length, 4);
     assert.equal(spark.cacheHitPct[0], 90);
     assert.equal(spark.cacheHitPct[1], 0);
+  });
+
+  it("resolveActiveRate matches Gemini Neon/Carbon display names and responseModel fallback", () => {
+    const neon = resolveActiveRate({ model: "Gemini Neon (High)", responseModel: "gemini-4-neon" });
+    assert.ok(neon != null);
+    assert.equal(neon.input, 3);
+    assert.equal(neon.output, 15);
+
+    const fallback = resolveActiveRate({ model: "Custom Alias", responseModel: "gemini-4-neon" });
+    assert.ok(fallback != null);
+    assert.equal(fallback.input, 3);
   });
 });

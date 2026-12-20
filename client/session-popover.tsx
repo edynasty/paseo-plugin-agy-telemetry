@@ -24,6 +24,7 @@ import {
 } from "../shared/format";
 import { ThroughputCacheChart } from "./charts";
 import { BottomPopover } from "./console/bottom/BottomPopover";
+import { isSheetLayout } from "./console/bottom/geometry";
 import { closePopover } from "./console/bottom/popoverState";
 import { classifyCacheStatus, formatDurationCompact } from "./console/bottom/speedLogic";
 import { telemetryStore } from "./store";
@@ -935,13 +936,16 @@ export function createSessionStatsComposerItem(client: PluginClientContext) {
 
     const title = formatSpeedTriggerTitle({ ...snap, tokenUnit: settings.tokenUnit });
     const popoverKey = `telemetry-speed:${snap.agentId}`;
+    const compactSheet = isSheetLayout(layout);
 
     return (
       <BottomPopover
         popoverKey={popoverKey}
         theme={theme}
         layout={layout}
-        preferredWidth={348}
+        preferredWidth={316}
+        contentPadding={14}
+        contentGap={6}
         title={snap.providerLabel && snap.providerLabel !== "AGY" ? `会话统计 · ${snap.providerLabel}` : "会话统计"}
         icon={<Icon name="Activity" size={16} color={colors.accent} />}
         accessibilityLabel={title}
@@ -962,71 +966,13 @@ export function createSessionStatsComposerItem(client: PluginClientContext) {
             </Text>
           </>
         )}
-        header={
-          snap.supportsDashboard ? (
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "flex-end",
-                gap: 6,
-                paddingHorizontal: 14,
-                paddingVertical: 8,
-                borderBottomWidth: 1,
-                borderBottomColor: colors.border,
-              }}
-            >
-              {snap.conversationId ? (
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => {
-                    closePopover(popoverKey);
-                    client.openScreen({
-                      screenId: "dashboard",
-                      params: {
-                        tab: "accounts",
-                        [ACCOUNTS_SCREEN_CONVERSATION_PARAM]: snap.conversationId,
-                      },
-                    });
-                  }}
-                  style={{
-                    paddingHorizontal: 9,
-                    paddingVertical: 4,
-                    borderRadius: 6,
-                    backgroundColor: withAlpha(colors.foregroundMuted, 0.14),
-                  }}
-                >
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foreground }}>会话账单</Text>
-                </Pressable>
-              ) : null}
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => {
-                  closePopover(popoverKey);
-                  client.openScreen({
-                    screenId: "dashboard",
-                    params: { tab: "telemetry", conversationId: snap.conversationId },
-                  });
-                }}
-                style={{
-                  paddingHorizontal: 9,
-                  paddingVertical: 4,
-                  borderRadius: 6,
-                  backgroundColor: withAlpha(colors.accent, 0.14),
-                }}
-              >
-                <Text style={{ fontSize: 11, fontWeight: "600", color: colors.accent }}>深度统计 ↗</Text>
-              </Pressable>
-            </View>
-          ) : null
-        }
       >
         <SessionStatsBody
           client={client}
           snap={snap}
           theme={theme}
           close={() => closePopover(popoverKey)}
-          showHeader={false}
+          showHeader={!compactSheet}
         />
       </BottomPopover>
     );

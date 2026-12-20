@@ -388,6 +388,7 @@ export function modelKey(label: string): string {
   }
   return clean
     .replace(/\s+/g, "-")
+    .replace(/^gemini-(neon|carbon|argon|hydrogen)(?=-|$)/, "gemini-4-$1")
     .replace(/(claude-(?:opus|sonnet|haiku)-\d+)\.(\d+)/g, "$1-$2")
     .replace(/(gpt-\d+)\.(\d+)/g, "$1-$2")
     .replace(/(deepseek-v\d+)\.(\d+)/g, "$1-$2")
@@ -445,12 +446,7 @@ export function resolveRate(
   return { active, standard, promo: hasScheduled ? rate : null, promoActive };
 }
 
-export function resolveActiveRate(
-  request: PriceableRequest,
-  rates: readonly ModelRate[] = DEFAULT_MODEL_RATES,
-  options: { pricingMode?: PricingMode; date?: string } = {},
-): RateTier | null {
-  const key = pricingKey(request);
+function matchRateByKey(key: string, rates: readonly ModelRate[]): ModelRate | null {
   if (!key) return null;
   let matched = rates.find((candidate) => key === candidate.model) ?? null;
   if (!matched) {
@@ -460,6 +456,18 @@ export function resolveActiveRate(
       }
     }
   }
+  return matched;
+}
+
+export function resolveActiveRate(
+  request: PriceableRequest,
+  rates: readonly ModelRate[] = DEFAULT_MODEL_RATES,
+  options: { pricingMode?: PricingMode; date?: string } = {},
+): RateTier | null {
+  const key = pricingKey(request);
+  const matched =
+    matchRateByKey(key, rates) ??
+    matchRateByKey(modelKey(String(request.responseModel || "")), rates);
   if (!matched) return null;
   const date =
     typeof request.timestampMs === "number" && Number.isFinite(request.timestampMs)

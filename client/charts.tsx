@@ -62,13 +62,17 @@ export function ThroughputCacheChart({
 
   if (Platform.OS === "web") {
     return (
-      <View style={{ width: "100%", height }}>
+      <View
+        onLayout={(e: LayoutChangeEvent) => setNativeWidth(Math.round(e.nativeEvent.layout.width))}
+        style={{ width: "100%", height }}
+      >
         <WebThroughputCacheChart
           points={points}
           avgTps={avgTps}
           speedColor={speedColor}
           cacheColor={cacheColor}
           mutedColor={theme.colors.foregroundMuted}
+          width={nativeWidth > 0 ? nativeWidth : 280}
           height={height}
           selectedIndex={selectedIndex}
           onSelectIndex={onSelectIndex}

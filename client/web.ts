@@ -47,6 +47,7 @@ export function WebThroughputCacheChart(props: {
   speedColor: string;
   cacheColor: string;
   mutedColor: string;
+  width?: number;
   height?: number;
   selectedIndex: number | null;
   onSelectIndex?: (index: number | null) => void;
@@ -60,12 +61,13 @@ export function WebThroughputCacheChart(props: {
     speedColor,
     cacheColor,
     mutedColor,
+    width = 280,
     height = 84,
     selectedIndex,
     onSelectIndex,
   } = props;
 
-  const W = 280;
+  const W = Math.max(120, Math.round(width));
   const H = height;
   const padL = 6;
   const padR = 8;
