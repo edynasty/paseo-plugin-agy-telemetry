@@ -2,9 +2,7 @@ import {
   useTranslation,
   type PluginClientContext,
   type PluginComposerItemProps,
-  type PluginScreenParams,
   type PluginSidebarItemProps,
-  type PluginSurfaceProps,
   type PluginWorkspaceRowBadgeItemProps,
 } from "@getpaseo/plugin/client";
 import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
@@ -24,14 +22,12 @@ import {
   subagentCheckSchema,
   updateStepsCardSchema,
 } from "../../shared/console/contracts";
-import { AccountsScreen } from "./AccountsScreen";
-import { observeAgents } from "./agents";
+import { observeAgents, type AgentObservation } from "./agents";
 import { ARTIFACTS_PANEL_ID, artifactsAttachmentSource, createArtifactsView } from "./artifacts";
 import { AgentContextItem } from "./bottom/ContextItem";
 import { ObservationContext } from "./bottom/ObservationContext";
 import { AgentSpeedItem } from "./bottom/SpeedItem";
 import { ComposerAccount } from "./composer";
-import { antigravityLogoSvg } from "./logo";
 import { errorMessage, messages } from "./messages";
 import { AskQuestionRow } from "./questions";
 import { QuotaSidebarItem } from "./sidebar";
@@ -41,24 +37,18 @@ import { CompactToolRow, LegacyUpdateStepsRow, UpdateStepsRow } from "./tools";
 import { registerSubagentTransforms } from "./transform";
 import { AccountsClientContext, registerAccountsClient } from "./useAccounts";
 
-const settingsLogo = { svg: antigravityLogoSvg("settings") };
-const commandLogo = { svg: antigravityLogoSvg("command") };
+export interface RegisteredAntigravityConsole {
+  readonly observation: AgentObservation;
+  dispose(): void;
+}
 
-export function registerAntigravityConsoleClient(client: PluginClientContext): () => void {
+export function registerAntigravityConsoleClient(client: PluginClientContext): RegisteredAntigravityConsole {
   const unregisterAccountsClient = registerAccountsClient(client);
   const subagents = createSubagentViews(client);
   const artifacts = createArtifactsView(client);
   const observation = observeAgents(client, subagents.SubagentsPopover);
   const title = messages.message("title");
 
-  function Screen(props: PluginSurfaceProps & { params?: PluginScreenParams }) {
-    observation.useNotifications();
-    return (
-      <AccountsClientContext.Provider value={client}>
-        <AccountsScreen {...props} observation={observation} />
-      </AccountsClientContext.Provider>
-    );
-  }
   function Sidebar(props: PluginSidebarItemProps) {
     observation.useNotifications();
     return (
@@ -117,8 +107,6 @@ export function registerAntigravityConsoleClient(client: PluginClientContext): (
   }
 
   const cleanup = [
-    client.addScreen({ id: "accounts", title, Component: Screen }),
-    client.addSettingsScreen({ id: "accounts", title, icon: settingsLogo, Component: Screen }),
     client.addSidebarFooterItem({ id: "accounts", title, Component: Sidebar }),
     client.addWorkspaceRowBadgeItem({
       id: "running-subagents",
@@ -131,13 +119,6 @@ export function registerAntigravityConsoleClient(client: PluginClientContext): (
       title: messages.message("questions.badgeTitle"),
       icon: "CircleHelp",
       Component: PendingQuestionsWorkspaceBadge,
-    }),
-    client.addCommandCenterItem({
-      id: "accounts",
-      title,
-      icon: commandLogo,
-      context: "global",
-      onSelect: ({ openScreen }) => openScreen({ screenId: "accounts" }),
     }),
     client.addCommandCenterItem({
       id: "refresh-quotas",
@@ -214,9 +195,13 @@ export function registerAntigravityConsoleClient(client: PluginClientContext): (
       Component: artifacts.ArtifactsPanel,
     }),
   ];
-  return () => {
-    unregisterAccountsClient();
-    observation.stop();
-    cleanup.forEach((remove) => remove());
+
+  return {
+    observation,
+    dispose() {
+      unregisterAccountsClient();
+      observation.stop();
+      cleanup.forEach((remove) => remove());
+    },
   };
 }

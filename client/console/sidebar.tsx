@@ -24,6 +24,7 @@ import { inlinePaceFits } from "./insights/pace";
 import { bucketForWindow, groupForPool, isBucketResetExpired, quotaPace } from "./quota";
 import { font, radius, remainingTone, space, tabular, tint, toneColor, type Colors } from "./theme";
 import { Badge, Bar, Button, Muted } from "./ui";
+import { UNIFIED_SCREEN_ID, UNIFIED_TAB_PARAM } from "../unified-navigation";
 import { useAccounts } from "./useAccounts";
 
 // Geometry follows the other footer rows (host status, built-in usage summary).
@@ -520,7 +521,7 @@ function QuotaOverview({
           accessibilityLabel={t("sidebar.openConsole")}
           onPress={() => {
             close();
-            openScreen({ screenId: "accounts" });
+            openScreen({ screenId: UNIFIED_SCREEN_ID, params: { [UNIFIED_TAB_PARAM]: "accounts" } });
           }}
           style={(state) => ({
             flexDirection: "row",
@@ -656,7 +657,7 @@ export function QuotaSidebarItem({ theme, layout, currentScreen, openScreen, ope
   const hideFiveHour = fiveHourDisabled && !fiveHour && Boolean(weekly || !weeklyDisabled);
   const hideWeekly = weeklyDisabled && !weekly && Boolean(fiveHour);
   const accountUnhealthy = Boolean(account && (!account.usable || account.status === "signed-out"));
-  const active = currentScreen?.screenId === "accounts";
+  const active = currentScreen?.screenId === UNIFIED_SCREEN_ID;
   const describe = (bucket: QuotaBucket | null, disabled: boolean) =>
     disabled
       ? t("off")

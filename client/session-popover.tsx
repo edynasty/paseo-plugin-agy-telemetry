@@ -140,7 +140,7 @@ export function createSessionStatsPopover(client: PluginClientContext) {
           <Pressable
             onPress={() => {
               close();
-              client.openScreen({ screenId: "dashboard" });
+              client.openScreen({ screenId: "dashboard", params: { tab: "telemetry" } });
             }}
             style={{
               alignSelf: "flex-start",
@@ -233,7 +233,7 @@ export function createSessionStatsPopover(client: PluginClientContext) {
                 close();
                 client.openScreen({
                   screenId: "dashboard",
-                  params: { conversationId: snap.conversationId },
+                  params: { tab: "telemetry", conversationId: snap.conversationId },
                 });
               }}
               style={{

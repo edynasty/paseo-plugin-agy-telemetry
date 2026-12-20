@@ -1,5 +1,6 @@
 import type { PluginClientContext, PluginScreenParams } from "@getpaseo/plugin/client";
 import { ACCOUNTS_SCREEN_CONVERSATION_PARAM } from "../../../shared/console/contracts";
+import { UNIFIED_SCREEN_ID, UNIFIED_TAB_PARAM } from "../../unified-navigation";
 
 export function openAccountsScreen(
   client: Pick<PluginClientContext, "openScreen">,
@@ -8,8 +9,11 @@ export function openAccountsScreen(
   const id = conversationId?.trim();
   client.openScreen(
     id
-      ? { screenId: "accounts", params: { [ACCOUNTS_SCREEN_CONVERSATION_PARAM]: id } }
-      : { screenId: "accounts" },
+      ? {
+          screenId: UNIFIED_SCREEN_ID,
+          params: { [UNIFIED_TAB_PARAM]: "accounts", [ACCOUNTS_SCREEN_CONVERSATION_PARAM]: id },
+        }
+      : { screenId: UNIFIED_SCREEN_ID, params: { [UNIFIED_TAB_PARAM]: "accounts" } },
   );
 }
 

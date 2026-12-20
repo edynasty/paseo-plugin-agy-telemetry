@@ -5,6 +5,12 @@ import { join, relative, resolve } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import ts from "typescript";
 import { stripSystemMessageNoise } from "../client/console/subagentNoise";
+import {
+  UNIFIED_SCREEN_ID,
+  UNIFIED_SETTINGS_ID,
+  openUnifiedConsole,
+  resolveInitialTab,
+} from "../client/unified-navigation";
 import contributeServer from "../index.server";
 import { dataDir as consoleDataDir } from "../server/console/paths";
 import { AccountStore } from "../server/console/store";
@@ -223,15 +229,42 @@ describe("antigravity-console integration", () => {
     }
 
     assert.deepEqual(duplicates, []);
-    assert.deepEqual([...(seen.get("addScreen") ?? [])].sort(), ["accounts", "dashboard"]);
-    assert.deepEqual([...(seen.get("addSettingsScreen") ?? [])].sort(), ["accounts", "telemetry-settings"]);
+    assert.deepEqual([...(seen.get("addScreen") ?? [])].sort(), ["UNIFIED_SCREEN_ID"]);
+    assert.deepEqual([...(seen.get("addSettingsScreen") ?? [])].sort(), ["UNIFIED_SETTINGS_ID"]);
+    assert.deepEqual([...(seen.get("addSidebarHeaderItem") ?? [])].sort(), ["agy-telemetry-nav"]);
+    assert.deepEqual([...(seen.get("addSidebarFooterItem") ?? [])].sort(), ["accounts"]);
     assert.deepEqual([...(seen.get("addSlashCommand") ?? [])].sort(), ["telemetry"]);
     assert.deepEqual([...(seen.get("addComposerItem") ?? [])].sort(), ["account", "context", "speed"]);
     assert.deepEqual([...(seen.get("addAgentPanel") ?? [])].sort(), ["ARTIFACTS_PANEL_ID", "SUBAGENT_PANEL_ID"]);
   });
 
-  it("client/console passes strict React Native / runtime boundary AST audit", () => {
-    const clientRoot = resolve("client/console");
+  it("unified navigation resolves initial tab and deep-link params cleanly", () => {
+    assert.equal(resolveInitialTab(undefined), "accounts");
+    assert.equal(resolveInitialTab({}), "accounts");
+    assert.equal(resolveInitialTab({ tab: "telemetry" }), "telemetry");
+    assert.equal(resolveInitialTab({ tab: "logs" }), "logs");
+    assert.equal(resolveInitialTab({ tab: "settings" }), "settings");
+    assert.equal(resolveInitialTab({ conversation: "conv-bill-1" }), "accounts");
+    assert.equal(resolveInitialTab({ conversationId: "conv-tel-1" }), "telemetry");
+    assert.equal(resolveInitialTab({ tab: "logs", conversationId: "conv-tel-1" }), "logs");
+
+    const calls: unknown[] = [];
+    const fakeClient = {
+      openScreen(arg: unknown) {
+        calls.push(arg);
+      },
+    };
+    openUnifiedConsole(fakeClient as never, { tab: "telemetry", conversationId: "abc-123" });
+    assert.deepEqual(calls[0], {
+      screenId: UNIFIED_SCREEN_ID,
+      params: { tab: "telemetry", conversationId: "abc-123" },
+    });
+    assert.equal(UNIFIED_SCREEN_ID, "dashboard");
+    assert.equal(UNIFIED_SETTINGS_ID, "agy-settings");
+  });
+
+  it("all client sources (excluding client/web.ts) pass strict React Native boundary AST audit", () => {
+    const clientRoot = resolve("client");
     const globals = new Set(["window", "document", "localStorage", "navigator"]);
     const violations: string[] = [];
 
@@ -245,7 +278,9 @@ describe("antigravity-console integration", () => {
       return out;
     }
 
-    const sources = walkFiles(clientRoot);
+    const sources = [resolve("index.client.tsx"), ...walkFiles(clientRoot)].filter(
+      (file) => relative(clientRoot, file) !== "web.ts",
+    );
     const program = ts.createProgram(sources, {
       noLib: true,
       noResolve: true,

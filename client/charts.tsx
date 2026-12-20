@@ -340,12 +340,14 @@ export function UsageHeatmap({
   currency,
   tokenUnit,
   compact = false,
+  heatmapScale,
 }: {
   theme: PluginTheme;
   days: readonly HeatmapDay[];
   currency: CurrencyCode;
   tokenUnit: TokenUnit;
   compact?: boolean;
+  heatmapScale?: readonly [string, string, string, string, string];
 }) {
   const [metric, setMetric] = useState<"tokens" | "requests" | "cost">("tokens");
   const [selectedDay, setSelectedDay] = useState<HeatmapDay | null>(null);
@@ -372,6 +374,14 @@ export function UsageHeatmap({
   }, [visibleDays, metric]);
 
   const cellColor = (val: number) => {
+    if (heatmapScale) {
+      if (!(val > 0) || !(maxVal > 0)) return heatmapScale[0];
+      const ratio = val / maxVal;
+      if (ratio < 0.25) return heatmapScale[1];
+      if (ratio < 0.5) return heatmapScale[2];
+      if (ratio < 0.75) return heatmapScale[3];
+      return heatmapScale[4];
+    }
     if (!(val > 0) || !(maxVal > 0)) return withAlpha(theme.colors.foregroundMuted, 0.14);
     const ratio = val / maxVal;
     const base = theme.colors.statusSuccess;
@@ -463,14 +473,23 @@ export function UsageHeatmap({
         )}
         <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
           <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>低</Text>
-          {[0, 0.2, 0.45, 0.7, 1].map((r, i) => (
+          {(heatmapScale
+            ? heatmapScale
+            : [
+                withAlpha(theme.colors.foregroundMuted, 0.14),
+                withAlpha(theme.colors.statusSuccess, 0.4),
+                withAlpha(theme.colors.statusSuccess, 0.58),
+                withAlpha(theme.colors.statusSuccess, 0.78),
+                theme.colors.statusSuccess,
+              ]
+          ).map((bg, i) => (
             <View
               key={i}
               style={{
                 width: 9,
                 height: 9,
                 borderRadius: 2,
-                backgroundColor: r === 0 ? withAlpha(theme.colors.foregroundMuted, 0.14) : withAlpha(theme.colors.statusSuccess, 0.25 + r * 0.75),
+                backgroundColor: bg,
               }}
             />
           ))}

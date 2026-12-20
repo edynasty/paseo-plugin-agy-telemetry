@@ -174,7 +174,7 @@ function AddAccountCard({ visual, onAdd }: { visual: ConsoleVisualTheme; onAdd()
   );
 }
 
-function AccountsGrid({
+export function AccountsGrid({
   accounts,
   visual,
   modalColors,
@@ -273,7 +273,7 @@ function AccountsGrid({
   );
 }
 
-function ManageAgentsDialogHost({
+export function ManageAgentsDialogHost({
   colors,
   account,
   accounts,
