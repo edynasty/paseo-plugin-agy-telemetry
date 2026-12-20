@@ -1,0 +1,393 @@
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import {
+  classifyModelRouting,
+  isAuxiliaryEvent,
+  normalizeEffort,
+  robustPeakTps,
+  summarizeEfforts,
+  summarizeResponseModelsFlat,
+  summarizeTtftValues,
+} from "../shared/analytics-math";
+import {
+  formatProviderDisplayName,
+  isAntigravityProvider,
+  type RequestEventRow,
+  type SessionChartPoint,
+  type SessionSubagentSummary,
+  type SessionTelemetrySnapshot,
+} from "../shared/contracts";
+import { estimateCacheSavingsUsd, type PricingMode } from "../shared/pricing";
+import {
+  readPaseoFallbackTelemetry,
+  resolveNonAgySessionTelemetry,
+  type PaseoLastUsage,
+} from "./adapters";
+import { applyPricingMode, readChildConversationIds, readConversationDb } from "./database";
+import { isValidConversationId, locateConversationDb } from "./paths";
+import { readTranscriptMetrics } from "./transcript";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function conversationIdFromPersistence(persistence: unknown): string | null {
+  if (!persistence) return null;
+  if (typeof persistence === "string") {
+    const trimmed = persistence.trim();
+    return trimmed || null;
+  }
+  if (typeof persistence !== "object") return null;
+
+  const record = persistence as Record<string, unknown>;
+  const meta =
+    record.metadata && typeof record.metadata === "object"
+      ? (record.metadata as Record<string, unknown>)
+      : undefined;
+
+  const candidates: unknown[] = [];
+  const pushProviderHandle = (handle: unknown) => {
+    const data =
+      handle && typeof handle === "object" ? ((handle as { data?: Record<string, unknown> }).data ?? null) : null;
+    if (data) {
+      candidates.push(data.sessionId, data.conversationId);
+    }
+  };
+
+  pushProviderHandle(meta?.pluginProviderPersistence);
+  for (const handle of [record.sessionId, record.nativeHandle]) {
+    if (typeof handle === "string" && handle.startsWith("plugin:")) {
+      try {
+        pushProviderHandle(JSON.parse(handle.slice(7)));
+      } catch {
+        /* try plain fields */
+      }
+    }
+  }
+  candidates.push(
+    record.conversationId,
+    record.nativeHandle,
+    record.sessionId,
+    meta?.conversationId,
+    meta?.nativeHandle,
+    meta?.sessionId,
+  );
+
+  const strings = candidates.filter((v): v is string => typeof v === "string");
+  return strings.find((v) => UUID_RE.test(v)) ?? strings.map((v) => v.trim()).find(Boolean) ?? null;
+}
+
+function summarizeSubagents(
+  appDataDir: string,
+  parentConversationId: string,
+  pricingMode: PricingMode,
+): SessionSubagentSummary | null {
+  const childIds = readChildConversationIds(appDataDir, parentConversationId);
+  if (!childIds.length) return null;
+
+  let count = 0;
+  let requests = 0;
+  let errorCount = 0;
+  let totalTokens = 0;
+  let costUsd = 0;
+  let priced = 0;
+
+  for (const childId of childIds) {
+    const loc = locateConversationDb(childId);
+    if (!loc) continue;
+    const childDb = readConversationDb(loc.dbPath, loc.source);
+    if (!childDb) continue;
+    count += 1;
+    const events = applyPricingMode(childDb.baseEvents, pricingMode);
+    for (const ev of events) {
+      requests += 1;
+      if (ev.status === "error") errorCount += 1;
+      totalTokens += ev.totalTokens;
+      if (ev.costUsd != null && Number.isFinite(ev.costUsd)) {
+        costUsd += ev.costUsd;
+        priced += 1;
+      }
+    }
+  }
+
+  if (count === 0) return null;
+  return {
+    count,
+    requests,
+    errorCount,
+    totalTokens,
+    costUsd: priced > 0 ? costUsd : null,
+  };
+}
+
+export function buildSessionTelemetrySnapshot(
+  agentId: string,
+  conversationId: string,
+  pricingMode: PricingMode,
+  fallbackEffort?: string | null,
+): SessionTelemetrySnapshot | null {
+  if (!isValidConversationId(conversationId)) return null;
+  const loc = locateConversationDb(conversationId);
+  if (!loc) return null;
+
+  const db = readConversationDb(loc.dbPath, loc.source);
+  if (!db) return null;
+
+  const events: RequestEventRow[] = applyPricingMode(db.baseEvents, pricingMode);
+  const rawDecodeEvents = events.filter((ev) => !isAuxiliaryEvent(ev));
+  const normFallback = normalizeEffort(fallbackEffort);
+  const hasExplicitEffort = rawDecodeEvents.some((ev) => Boolean(normalizeEffort(ev.effort)));
+  const decodeEvents =
+    !hasExplicitEffort && normFallback
+      ? rawDecodeEvents.map((ev) => ({ ...ev, effort: normFallback }))
+      : rawDecodeEvents;
+  const transcript = readTranscriptMetrics(loc.appDataDir, conversationId, db.times);
+
+  let inputTokens = 0;
+  let cacheReadTokens = 0;
+  let outputTokens = 0;
+  let thinkingTokens = 0;
+  let responseTokens = 0;
+  let costUsd = 0;
+  let pricedCount = 0;
+  let successCount = 0;
+  let errorCount = 0;
+  let retryCount = 0;
+  let modelTimeMs = 0;
+  let timedStreamOut = 0;
+  let timedStreamMs = 0;
+  let timedWholeOut = 0;
+  let timedWholeMs = 0;
+  const ttfts: number[] = [];
+
+  for (const ev of events) {
+    inputTokens += ev.inputTokens;
+    cacheReadTokens += ev.cacheReadTokens;
+    outputTokens += ev.outputTokens;
+    thinkingTokens += ev.thinkingTokens;
+    responseTokens += ev.responseTokens;
+    if (ev.costUsd != null && Number.isFinite(ev.costUsd)) {
+      costUsd += ev.costUsd;
+      pricedCount += 1;
+    }
+    if (ev.status === "success") successCount += 1;
+    else if (ev.status === "error") errorCount += 1;
+    retryCount += ev.retryErrors.length || (ev.status !== "error" && ev.retries > 0 ? ev.retries : 0);
+    if (ev.durationMs != null && ev.durationMs > 0) modelTimeMs += ev.durationMs;
+    else if (ev.ttftMs != null || ev.streamingMs != null) modelTimeMs += (ev.ttftMs ?? 0) + (ev.streamingMs ?? 0);
+
+    if (!isAuxiliaryEvent(ev)) {
+      if (ev.ttftMs != null && ev.ttftMs > 0) ttfts.push(ev.ttftMs);
+      if (ev.outputTokens > 0) {
+        if (ev.tpsMode === "stream" && ev.streamingMs && ev.streamingMs > 0) {
+          timedStreamOut += ev.outputTokens;
+          timedStreamMs += ev.streamingMs;
+        } else if (ev.durationMs && ev.durationMs > 0) {
+          timedWholeOut += ev.outputTokens;
+          timedWholeMs += ev.durationMs;
+        }
+      }
+    }
+  }
+
+  const totalTokens = inputTokens + cacheReadTokens + outputTokens;
+  const totalIn = inputTokens + cacheReadTokens;
+  const cacheHitPct = totalIn > 0 ? Number(((cacheReadTokens / totalIn) * 100).toFixed(1)) : null;
+
+  const avgTps =
+    timedStreamMs > 0
+      ? Number(((timedStreamOut * 1000) / timedStreamMs).toFixed(1))
+      : timedWholeMs > 0
+        ? Number(((timedWholeOut * 1000) / timedWholeMs).toFixed(1))
+        : null;
+  const peakTps = robustPeakTps(decodeEvents);
+
+  const distinctResponseModels: string[] = [];
+  let latestResponseModel = "";
+  let variantSwitched = false;
+  let lastRespEvent: RequestEventRow | null = null;
+  for (const ev of decodeEvents) {
+    const resp = ev.responseModel.trim();
+    if (!resp) continue;
+    if (!distinctResponseModels.includes(resp)) distinctResponseModels.push(resp);
+    if (ev.variantSwitched) variantSwitched = true;
+    latestResponseModel = resp;
+    lastRespEvent = ev;
+  }
+
+  const latestDecode = decodeEvents[decodeEvents.length - 1] ?? null;
+  const requestedModel = latestDecode?.model || lastRespEvent?.model || "Unknown";
+  const routing = latestResponseModel
+    ? classifyModelRouting({
+        model: lastRespEvent?.model ?? requestedModel,
+        responseModel: latestResponseModel,
+        modelEnum: lastRespEvent?.modelEnum,
+      })
+    : { kind: "unknown" as const, badge: "" };
+
+  const recentCandidates = decodeEvents.filter(
+    (ev) => ev.tps != null || ev.outputTokens > 0 || ev.cacheHitPct != null,
+  );
+  const tail14 = recentCandidates.slice(-14);
+  const recentSeries: SessionChartPoint[] = tail14.map((ev, index) => ({
+    idx: index,
+    timestampMs: ev.timestampMs,
+    tps: ev.tps,
+    tpsMode: ev.tpsMode,
+    cacheHitPct: ev.cacheHitPct,
+    outputTokens: ev.outputTokens,
+    inputTokens: ev.inputTokens,
+    cacheReadTokens: ev.cacheReadTokens,
+    ttftMs: ev.ttftMs,
+    retries: ev.retries,
+    error: ev.error,
+    responseModel: ev.responseModel,
+    routingKind: ev.routingKind,
+    routingBadge: ev.routingBadge,
+    variantSwitched: ev.variantSwitched,
+    effort: ev.effort,
+  }));
+
+  const lastPoint = recentSeries[recentSeries.length - 1] ?? null;
+  const ttftSummary = summarizeTtftValues(ttfts);
+  const cacheSavingsUsd = estimateCacheSavingsUsd(events, { pricingMode });
+  const byEffort = summarizeEfforts(decodeEvents);
+  let latestEffort = "";
+  for (let i = decodeEvents.length - 1; i >= 0; i--) {
+    const eff = normalizeEffort(decodeEvents[i].effort);
+    if (eff) {
+      latestEffort = eff;
+      break;
+    }
+  }
+  if (!latestEffort) latestEffort = normFallback;
+  const byResponseModel = summarizeResponseModelsFlat(decodeEvents);
+  const subagents = summarizeSubagents(loc.appDataDir, conversationId, pricingMode);
+
+  const fallbackTurnCount = Math.max(distinctResponseModels.length > 0 || events.length > 0 ? 1 : 0);
+
+  return {
+    agentId,
+    conversationId,
+    provider: "antigravity",
+    providerLabel: formatProviderDisplayName("antigravity"),
+    telemetryTier: "full",
+    supportsDashboard: true,
+    source: loc.source,
+    turnCount: transcript ? transcript.turnCount : fallbackTurnCount,
+    stepCount: transcript ? transcript.stepCount : db.stepCount,
+    requestedModel,
+    latestResponseModel: latestResponseModel || requestedModel,
+    routingKind: routing.kind,
+    routingBadge: routing.badge,
+    variantSwitched,
+    distinctResponseModels,
+    totalTokens,
+    inputTokens,
+    cacheReadTokens,
+    outputTokens,
+    thinkingTokens,
+    responseTokens,
+    cacheHitPct,
+    costUsd: pricedCount > 0 ? costUsd : null,
+    cacheSavingsUsd,
+    avgTps,
+    peakTps,
+    latestTps: lastPoint?.tps ?? null,
+    latestTpsMode: lastPoint?.tpsMode ?? null,
+    latestOutputTokens: lastPoint?.outputTokens ?? latestDecode?.outputTokens ?? 0,
+    latestTtftMs: lastPoint?.ttftMs ?? latestDecode?.ttftMs ?? null,
+    latestRetries: lastPoint?.retries ?? latestDecode?.retries ?? 0,
+    recentSeries,
+    requests: events.length,
+    successCount,
+    errorCount,
+    retryCount,
+    toolCount: transcript?.toolCount ?? 0,
+    modelTimeMs: modelTimeMs > 0 ? modelTimeMs : null,
+    toolTimeMs: transcript?.toolTimeMs ?? null,
+    avgTtftMs: ttftSummary.avgTtftMs,
+    p50TtftMs: ttftSummary.p50TtftMs,
+    p90TtftMs: ttftSummary.p90TtftMs,
+    latestEffort,
+    byEffort,
+    byResponseModel,
+    context: db.context,
+    subagents,
+    updatedAtMs: Date.now(),
+  };
+}
+
+export async function resolveSessionTelemetryBatch(
+  agentIds: readonly string[],
+  pricingMode: PricingMode,
+  context: PluginHandlerContext,
+): Promise<{ sessions: Record<string, SessionTelemetrySnapshot | null> }> {
+  const uniqueIds = [...new Set(agentIds.filter(Boolean))];
+  const entries = await Promise.all(
+    uniqueIds.map(async (agentId) => {
+      try {
+        const ref = context.paseo.agents.ref(agentId);
+        let snapshot = ref.current();
+        if (!snapshot || (!snapshot.persistence && !snapshot.lastUsage)) {
+          const refreshed = await ref.refresh().catch(() => null);
+          snapshot = refreshed?.agent ?? snapshot ?? null;
+        }
+        if (!snapshot) return [agentId, null] as const;
+
+        const provider = String(snapshot.provider || snapshot.persistence?.provider || "").trim();
+        const persistenceMeta =
+          snapshot.persistence?.metadata && typeof snapshot.persistence.metadata === "object"
+            ? (snapshot.persistence.metadata as Record<string, unknown>)
+            : undefined;
+        const model =
+          snapshot.runtimeInfo?.model ??
+          snapshot.model ??
+          (typeof persistenceMeta?.model === "string" ? persistenceMeta.model : null);
+        const rawSnap = snapshot as unknown as {
+          runtimeInfo?: { thinkingOptionId?: string | null };
+          effectiveThinkingOptionId?: string | null;
+          thinkingOptionId?: string | null;
+        };
+        const snapshotEffort =
+          rawSnap.runtimeInfo?.thinkingOptionId ??
+          rawSnap.effectiveThinkingOptionId ??
+          rawSnap.thinkingOptionId ??
+          (typeof persistenceMeta?.thinkingOptionId === "string" ? persistenceMeta.thinkingOptionId : null);
+        const lastUsage = (snapshot.lastUsage ?? null) as PaseoLastUsage | null;
+        const convId = conversationIdFromPersistence(snapshot.persistence);
+
+        if (isAntigravityProvider(provider) || (!provider && convId && UUID_RE.test(convId))) {
+          const agy = convId ? buildSessionTelemetrySnapshot(agentId, convId, pricingMode, snapshotEffort) : null;
+          if (agy) return [agentId, agy] as const;
+          const fallback = readPaseoFallbackTelemetry({
+            agentId,
+            provider: provider || "antigravity",
+            model,
+            effort: snapshotEffort,
+            lastUsage,
+            pricingMode,
+            supportsDashboard: true,
+          });
+          return [agentId, fallback] as const;
+        }
+
+        const telemetry = resolveNonAgySessionTelemetry({
+          agentId,
+          provider,
+          persistence: snapshot.persistence,
+          model,
+          effort: snapshotEffort,
+          lastUsage,
+          pricingMode,
+        });
+        return [agentId, telemetry] as const;
+      } catch {
+        return [agentId, null] as const;
+      }
+    }),
+  );
+
+  const sessions: Record<string, SessionTelemetrySnapshot | null> = {};
+  for (const [id, data] of entries) {
+    sessions[id] = data;
+  }
+  return { sessions };
+}

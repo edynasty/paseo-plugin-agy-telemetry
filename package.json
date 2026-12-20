@@ -22,10 +22,12 @@
     "index.server.tsx",
     "client/",
     "server/",
-    "shared/"
+    "shared/",
+    "scripts/"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "typecheck:all": "tsc --noEmit && tsc --noEmit -p plugins/agy-auto-compact/tsconfig.json && tsc --noEmit -p plugins/session-stats/tsconfig.json",
     "test": "bun test"
   },
   "devDependencies": {

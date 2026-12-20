@@ -1,0 +1,116 @@
+import {
+  useComposer,
+  type PluginClientContext,
+  type PluginComposerItemProps,
+} from "@getpaseo/plugin/client";
+import { useSyncExternalStore } from "react";
+import { View } from "react-native";
+import {
+  AGENT_ID_METADATA_KEY,
+  isAntigravityProvider,
+} from "../shared/console/contracts";
+import { formatSpeedTriggerLabel } from "../shared/format";
+import { useAutoCompact } from "./auto-compact-query";
+import type { AgentObservation } from "./console/agents";
+import { AgentContextItem } from "./console/bottom/ContextItem";
+import { ObservationContext } from "./console/bottom/ObservationContext";
+import { contextStore } from "./console/context";
+import { radius, tint } from "./console/theme";
+import { AccountsClientContext, useAccounts } from "./console/useAccounts";
+import {
+  SessionStatsBottomTrigger,
+  resolveComposerSessionSnapshot,
+} from "./session-popover";
+import { telemetryStore } from "./store";
+
+function UnifiedBottomCapsuleInner(
+  props: PluginComposerItemProps & { client: PluginClientContext },
+) {
+  const { client, theme } = props;
+  const { colors } = theme;
+  const composer = useComposer();
+  const { data: accountsData } = useAccounts();
+  useSyncExternalStore(contextStore.subscribe, contextStore.snapshot);
+  useSyncExternalStore(telemetryStore.subscribe, telemetryStore.snapshot);
+
+  const rawAgentId = composer.context === "agent" ? composer.agent.metadata[AGENT_ID_METADATA_KEY] : null;
+  const agentId = typeof rawAgentId === "string" && rawAgentId.length > 0 ? rawAgentId : null;
+  const isAgyAgent =
+    composer.context === "agent" &&
+    isAntigravityProvider(composer.agent.provider) &&
+    Boolean(agentId);
+  const autoCompact = useAutoCompact(isAgyAgent);
+
+  if (composer.context !== "agent") {
+    return null;
+  }
+
+  const native = agentId ? contextStore.isNative(agentId) : false;
+  const usage = agentId ? contextStore.get(agentId) : undefined;
+  const showLeft =
+    isAgyAgent &&
+    Boolean(accountsData) &&
+    !accountsData!.hiddenUi.context &&
+    !(native && accountsData!.hiddenUi.nativeContext) &&
+    Boolean(usage || autoCompact.data);
+
+  const settings = telemetryStore.getSettings();
+  const snap =
+    settings.showSpeedPill && settings.speedPillPlacement === "composer"
+      ? resolveComposerSessionSnapshot(client, composer)
+      : null;
+  const rightLabel = snap
+    ? formatSpeedTriggerLabel({ ...snap, tokenUnit: settings.tokenUnit }, "composer")
+    : "";
+  const showRight = Boolean(snap && rightLabel);
+
+  if (!showLeft && !showRight) {
+    return null;
+  }
+
+  if (showLeft && showRight) {
+    return (
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          borderRadius: radius.md,
+          borderWidth: 1,
+          borderColor: tint(colors.foreground, 0.1),
+          backgroundColor: tint(colors.foreground, 0.03),
+        }}
+      >
+        <AgentContextItem {...props} splitPosition="left" />
+        <View
+          style={{
+            width: 1,
+            height: 14,
+            backgroundColor: tint(colors.foreground, 0.12),
+          }}
+        />
+        <SessionStatsBottomTrigger {...props} client={client} splitPosition="right" />
+      </View>
+    );
+  }
+
+  if (showLeft) {
+    return <AgentContextItem {...props} splitPosition="solo" />;
+  }
+
+  return <SessionStatsBottomTrigger {...props} client={client} splitPosition="solo" />;
+}
+
+export function createUnifiedBottomCapsule(
+  client: PluginClientContext,
+  observation: AgentObservation,
+) {
+  return function UnifiedBottomCapsule(props: PluginComposerItemProps) {
+    return (
+      <AccountsClientContext.Provider value={client}>
+        <ObservationContext.Provider value={observation}>
+          <UnifiedBottomCapsuleInner {...props} client={client} />
+        </ObservationContext.Provider>
+      </AccountsClientContext.Provider>
+    );
+  };
+}

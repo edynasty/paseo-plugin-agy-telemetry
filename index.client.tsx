@@ -6,13 +6,13 @@ import type {
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { observeAgents } from "./client/agents";
+import { createUnifiedBottomCapsule } from "./client/bottom-capsule";
 import { antigravityBrandMark, antigravityLogoSvg } from "./client/console/logo";
 import { messages } from "./client/console/messages";
 import { registerAntigravityConsoleClient } from "./client/console/register";
 import { AccountsClientContext } from "./client/console/useAccounts";
 import {
   ContextBreakdownPopover,
-  createSessionStatsComposerItem,
   createSessionStatsPopover,
 } from "./client/session-popover";
 import { telemetryStore } from "./client/store";
@@ -37,8 +37,8 @@ function ConsoleSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProp
 export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
   const SessionStatsPopover = createSessionStatsPopover(client);
-  const SessionStatsComposerItem = createSessionStatsComposerItem(client);
   const consoleReg = registerAntigravityConsoleClient(client);
+  const UnifiedBottomCapsule = createUnifiedBottomCapsule(client, consoleReg.observation);
   cleanups.push(consoleReg.dispose);
 
   const consoleTitle = messages.message("title");
@@ -129,8 +129,8 @@ export default function contribute(client: PluginClientContext) {
 
   cleanups.push(
     client.addComposerItem({
-      id: "speed",
-      Component: SessionStatsComposerItem,
+      id: "context-speed",
+      Component: UnifiedBottomCapsule,
     }),
   );
 

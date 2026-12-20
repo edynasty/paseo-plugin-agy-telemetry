@@ -4,9 +4,18 @@ import {
   useTranslation,
   type PluginSurfaceProps,
 } from "@getpaseo/plugin/client";
-import { ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
+import {
+  COOLDOWN_OPTIONS,
+  MAX_THRESHOLD_TOKENS,
+  MIN_THRESHOLD_TOKENS,
+  THRESHOLD_PRESETS,
+  formatTokensCompact,
+  parseThresholdInput,
+  type AutoCompactConfigValues,
+} from "../shared/auto-compact";
 import {
   AUTO_ACCOUNT_ID,
   CONSOLE_THEME_IDS,
@@ -29,6 +38,7 @@ import {
 } from "../shared/console/contracts";
 import { telemetrySettings, type TelemetrySettingsValues } from "../shared/contracts";
 import { CURRENCY_META, SUPPORTED_CURRENCIES } from "../shared/format";
+import { useAutoCompact } from "./auto-compact-query";
 import { resolveConsoleTheme, type ConsoleVisualTheme } from "./console/consoleThemes";
 import { ConfirmHideSystem, RoutingPreviewDialog, WorkspaceDefaultsDialog } from "./console/dialogs";
 import { displayLabel } from "./console/labels";
@@ -86,6 +96,10 @@ export function UnifiedSettingsContent({
   const setHiddenUi = useRpc(setHiddenUiRpc);
 
   const settings = useSettings(telemetrySettings);
+  const autoCompact = useAutoCompact(true);
+  const [acSaving, setAcSaving] = useState(false);
+  const [acInstallingHook, setAcInstallingHook] = useState(false);
+  const [customThresholdText, setCustomThresholdText] = useState("");
 
   useEffect(() => {
     if (settings.status === "ready") {
@@ -117,6 +131,56 @@ export function UnifiedSettingsContent({
     [settings, toast],
   );
 
+  const saveAutoCompactPatch = useCallback(
+    async (patch: Partial<AutoCompactConfigValues>, successMessage = "自动压缩设置已保存") => {
+      if (acSaving) return;
+      setAcSaving(true);
+      try {
+        await autoCompact.save(patch);
+        toast.show(successMessage, { variant: "success" });
+      } catch (reason) {
+        toast.error(errorMessage(reason));
+      } finally {
+        setAcSaving(false);
+      }
+    },
+    [acSaving, autoCompact, toast],
+  );
+
+  const handleApplyCustomThreshold = useCallback(() => {
+    const parsed = parseThresholdInput(customThresholdText);
+    if ("errorCode" in parsed) {
+      if (parsed.errorCode === "empty") {
+        toast.error("请输入阈值，如 272k 或 320000");
+      } else if (parsed.errorCode === "out_of_range") {
+        toast.error(
+          `阈值需在 ${formatTokensCompact(MIN_THRESHOLD_TOKENS)} ~ ${formatTokensCompact(MAX_THRESHOLD_TOKENS)} 之间`,
+        );
+      } else {
+        toast.error("格式无效，请输入如 250k、320000 或 0.5m");
+      }
+      return;
+    }
+    setCustomThresholdText("");
+    void saveAutoCompactPatch(
+      { enabled: true, thresholdTokens: parsed.tokens },
+      `自动压缩阈值已设为 ${formatTokensCompact(parsed.tokens)}`,
+    );
+  }, [customThresholdText, saveAutoCompactPatch, toast]);
+
+  const handleInstallAutoCompactHook = useCallback(async () => {
+    if (acInstallingHook) return;
+    setAcInstallingHook(true);
+    try {
+      const res = await autoCompact.installHook();
+      toast.show(res.message, { variant: res.hookInstalled ? "success" : "error" });
+    } catch (reason) {
+      toast.error(errorMessage(reason));
+    } finally {
+      setAcInstallingHook(false);
+    }
+  }, [acInstallingHook, autoCompact, toast]);
+
   const fallback =
     data && data.defaultAccountId !== AUTO_ACCOUNT_ID
       ? data.accounts.find((account) => account.id === data.defaultAccountId)
@@ -136,6 +200,22 @@ export function UnifiedSettingsContent({
     value: code,
     label: CURRENCY_META[code].label,
   }));
+
+  const acConfig = autoCompact.data?.config ?? null;
+  const acStatus = autoCompact.data?.status ?? null;
+  const acThresholdOptions = (() => {
+    const base = THRESHOLD_PRESETS.map((preset) => ({
+      value: String(preset.tokens),
+      label: preset.recommended ? `${preset.shortLabel}（推荐）` : preset.shortLabel,
+    }));
+    if (acConfig && !THRESHOLD_PRESETS.some((preset) => preset.tokens === acConfig.thresholdTokens)) {
+      base.unshift({
+        value: String(acConfig.thresholdTokens),
+        label: `自定义 ${formatTokensCompact(acConfig.thresholdTokens)}`,
+      });
+    }
+    return base;
+  })();
 
   return (
     <View style={{ gap: space.xl }}>
@@ -322,6 +402,186 @@ export function UnifiedSettingsContent({
               )}
             />
           ) : null}
+        </View>
+      ) : null}
+
+      {/* 1.5 Auto-Compact */}
+      {acConfig && acStatus ? (
+        <View style={{ gap: space.md }}>
+          <ConsoleSectionHeader visual={visual} title="自动压缩（Auto-Compact）" />
+          {!acStatus.ownership.isOwner ? (
+            <Callout
+              colors={canvas}
+              tone="accent"
+              icon="Info"
+              title={`由独立插件 ${acStatus.ownership.ownerPluginId ?? "paseo-agy-auto-compact"} 执行中 · 配置实时共享`}
+            >
+              <Text style={{ ...font.caption, color: canvas.foregroundMuted }}>
+                当前已自动避让 Hook 以避免重复触发压缩；移除独立插件后本插件将自动接管，无需重新配置。
+              </Text>
+            </Callout>
+          ) : null}
+          <ConsoleSettingsCard visual={visual}>
+            <ConsoleSettingsRow
+              visual={visual}
+              first
+              label="启用自动压缩"
+              hint="在 Antigravity 上下文达到阈值时，结合原生覆盖、中途刹车与回合末兜底自动触发压缩。"
+              disabled={acSaving}
+            >
+              <ConsoleSwitch
+                visual={visual}
+                label="启用自动压缩"
+                value={acConfig.enabled}
+                disabled={acSaving}
+                onValueChange={(enabled) =>
+                  void saveAutoCompactPatch(
+                    { enabled },
+                    enabled ? "自动压缩已开启" : "自动压缩已暂停",
+                  )
+                }
+              />
+            </ConsoleSettingsRow>
+            <ConsoleSettingsRow
+              visual={visual}
+              label="触发阈值"
+              hint={`推荐 272K（支持自定义 ${formatTokensCompact(MIN_THRESHOLD_TOKENS)} ~ ${formatTokensCompact(MAX_THRESHOLD_TOKENS)}）。`}
+              disabled={acSaving || !acConfig.enabled}
+            >
+              <ConsoleSelect
+                colors={canvas}
+                modalColors={modalColors}
+                title="自动压缩触发阈值"
+                disabled={acSaving || !acConfig.enabled}
+                value={String(acConfig.thresholdTokens)}
+                options={acThresholdOptions}
+                onValueChange={(value) => {
+                  const tokens = Number(value);
+                  if (Number.isFinite(tokens)) {
+                    void saveAutoCompactPatch(
+                      { enabled: true, thresholdTokens: tokens },
+                      `自动压缩阈值已设为 ${formatTokensCompact(tokens)}`,
+                    );
+                  }
+                }}
+              />
+            </ConsoleSettingsRow>
+            <ConsoleSettingsRow
+              visual={visual}
+              label="自定义阈值"
+              hint="输入如 180k、320000 或 0.5m 后点击应用。"
+              disabled={acSaving}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+                <View style={{ width: 112 }}>
+                  <TextInput
+                    value={customThresholdText}
+                    onChangeText={setCustomThresholdText}
+                    placeholder="如 320k"
+                    editable={!acSaving}
+                    onSubmitEditing={handleApplyCustomThreshold}
+                  />
+                </View>
+                <Button
+                  colors={canvas}
+                  size="sm"
+                  variant="secondary"
+                  label="应用"
+                  disabled={acSaving || !customThresholdText.trim()}
+                  onPress={handleApplyCustomThreshold}
+                />
+              </View>
+            </ConsoleSettingsRow>
+            <ConsoleSettingsRow
+              visual={visual}
+              label="AGY 原生阈值覆盖"
+              hint={
+                acStatus.agyVersion
+                  ? acStatus.nativeOverrideSupported
+                    ? `已检测到 AGY v${acStatus.agyVersion}，支持原生上下文上限覆盖。`
+                    : `当前 AGY v${acStatus.agyVersion} 低于 1.5.32，将依赖刹车 Hook 与回合末兜底。`
+                  : "未检测到 AGY CLI 版本，默认随启动环境注入阈值。"
+              }
+              disabled={acSaving || !acConfig.enabled}
+            >
+              <ConsoleSwitch
+                visual={visual}
+                label="AGY 原生阈值覆盖"
+                value={acConfig.nativeAutoCompact}
+                disabled={acSaving || !acConfig.enabled}
+                onValueChange={(nativeAutoCompact) => void saveAutoCompactPatch({ nativeAutoCompact })}
+              />
+            </ConsoleSettingsRow>
+            <ConsoleSettingsRow
+              visual={visual}
+              label="中途刹车 Hook"
+              hint={
+                acStatus.hookInstalled
+                  ? `已注册至 ${acStatus.hooksFilePath}`
+                  : "未安装 PreInvocation Hook，单轮长工具链中可能超阈后再压缩。"
+              }
+              disabled={acSaving || !acConfig.enabled}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+                {!acStatus.hookInstalled ? (
+                  <Button
+                    colors={canvas}
+                    size="sm"
+                    variant="secondary"
+                    label={acInstallingHook ? "安装中…" : "安装 Hook"}
+                    loading={acInstallingHook}
+                    disabled={acInstallingHook}
+                    onPress={() => void handleInstallAutoCompactHook()}
+                  />
+                ) : null}
+                <ConsoleSwitch
+                  visual={visual}
+                  label="中途刹车 Hook"
+                  value={acConfig.midTurnBrake}
+                  disabled={acSaving || !acConfig.enabled}
+                  onValueChange={(midTurnBrake) => void saveAutoCompactPatch({ midTurnBrake })}
+                />
+              </View>
+            </ConsoleSettingsRow>
+            <ConsoleSettingsRow
+              visual={visual}
+              label="回合末自动压缩"
+              hint="单轮结束后若上下文仍超阈值，自动追加 /compact 压缩指令。"
+              disabled={acSaving || !acConfig.enabled}
+            >
+              <ConsoleSwitch
+                visual={visual}
+                label="回合末自动压缩"
+                value={acConfig.endOfTurnCompact}
+                disabled={acSaving || !acConfig.enabled}
+                onValueChange={(endOfTurnCompact) => void saveAutoCompactPatch({ endOfTurnCompact })}
+              />
+            </ConsoleSettingsRow>
+            <ConsoleSettingsRow
+              visual={visual}
+              label="防抖冷却时间"
+              hint="两次自动压缩之间的最短间隔，避免连续反复压缩。"
+              disabled={acSaving || !acConfig.enabled}
+            >
+              <ConsoleSelect
+                colors={canvas}
+                modalColors={modalColors}
+                title="防抖冷却时间"
+                disabled={acSaving || !acConfig.enabled}
+                value={String(acConfig.cooldownMs)}
+                options={COOLDOWN_OPTIONS.map((opt) => ({
+                  value: String(opt.ms),
+                  label: opt.label,
+                }))}
+                onValueChange={(value) => {
+                  const ms = Number(value);
+                  if (Number.isFinite(ms)) {
+                    void saveAutoCompactPatch({ cooldownMs: ms });
+                  }
+                }}
+              />
+            </ConsoleSettingsRow>
+          </ConsoleSettingsCard>
         </View>
       ) : null}
 

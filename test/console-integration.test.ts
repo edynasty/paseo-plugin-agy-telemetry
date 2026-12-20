@@ -13,11 +13,19 @@ import {
   resolveInitialTab,
 } from "../client/unified-navigation";
 import contributeServer from "../index.server";
+import contributeAutoCompactServer from "../plugins/agy-auto-compact/index.server";
+import contributeSessionStatsServer from "../plugins/session-stats/index.server";
 import { buildSparklines } from "../shared/analytics-math";
+import {
+  buildCompactCommand,
+  formatTokensCompact,
+  parseThresholdInput,
+} from "../shared/auto-compact";
 import { resolveActiveRate } from "../shared/pricing";
 import { dataDir as consoleDataDir } from "../server/console/paths";
 import { AccountStore } from "../server/console/store";
 import { listAllCliAppDataDirs, locateConversationDb } from "../server/paths";
+import { PluginLeaseController } from "../server/plugin-lease";
 
 const tempDirs: string[] = [];
 
@@ -173,6 +181,9 @@ describe("antigravity-console integration", () => {
       assert.ok(rpcNames.has("subagents.list"));
       assert.ok(rpcNames.has("artifacts.list"));
       assert.ok(rpcNames.has("orchestrator.get"));
+      assert.ok(rpcNames.has("auto-compact.get"));
+      assert.ok(rpcNames.has("auto-compact.save"));
+      assert.ok(rpcNames.has("auto-compact.install-hook"));
       assert.ok(hookNames.includes("agent.create.before"));
       assert.ok(hookNames.includes("agent.open.before"));
       assert.ok(hookNames.includes("agent.turn.before"));
@@ -237,7 +248,7 @@ describe("antigravity-console integration", () => {
     assert.deepEqual([...(seen.get("addSidebarHeaderItem") ?? [])].sort(), ["agy-telemetry-nav"]);
     assert.deepEqual([...(seen.get("addSidebarFooterItem") ?? [])].sort(), ["accounts"]);
     assert.deepEqual([...(seen.get("addSlashCommand") ?? [])].sort(), ["telemetry"]);
-    assert.deepEqual([...(seen.get("addComposerItem") ?? [])].sort(), ["account", "context", "speed"]);
+    assert.deepEqual([...(seen.get("addComposerItem") ?? [])].sort(), ["account", "context-speed"]);
     assert.deepEqual([...(seen.get("addAgentPanel") ?? [])].sort(), ["ARTIFACTS_PANEL_ID", "SUBAGENT_PANEL_ID"]);
   });
 
@@ -266,13 +277,14 @@ describe("antigravity-console integration", () => {
     assert.equal(UNIFIED_SETTINGS_ID, "agy-settings");
   });
 
-  it("all client sources (excluding client/web.ts) pass strict React Native boundary AST audit", () => {
-    const clientRoot = resolve("client");
+  it("all client sources across root and sub-plugins (excluding web.ts) pass strict React Native boundary AST audit", () => {
+    const repoRoot = resolve(".");
     const globals = new Set(["window", "document", "localStorage", "navigator"]);
     const violations: string[] = [];
 
     function walkFiles(dir: string): string[] {
       const out: string[] = [];
+      if (!existsSync(dir)) return out;
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         const full = join(dir, entry.name);
         if (entry.isDirectory()) out.push(...walkFiles(full));
@@ -281,9 +293,14 @@ describe("antigravity-console integration", () => {
       return out;
     }
 
-    const sources = [resolve("index.client.tsx"), ...walkFiles(clientRoot)].filter(
-      (file) => relative(clientRoot, file) !== "web.ts",
-    );
+    const sources = [
+      resolve("index.client.tsx"),
+      ...walkFiles(resolve("client")),
+      resolve("plugins/session-stats/index.client.tsx"),
+      ...walkFiles(resolve("plugins/session-stats/client")),
+      resolve("plugins/agy-auto-compact/index.client.tsx"),
+      ...walkFiles(resolve("plugins/agy-auto-compact/client")),
+    ].filter((file) => existsSync(file) && !file.endsWith("/web.ts"));
     const program = ts.createProgram(sources, {
       noLib: true,
       noResolve: true,
@@ -293,7 +310,7 @@ describe("antigravity-console integration", () => {
     const checker = program.getTypeChecker();
 
     for (const source of sources) {
-      const rel = relative(clientRoot, source);
+      const rel = relative(repoRoot, source);
       const sf = program.getSourceFile(source)!;
       for (const stmt of sf.statements) {
         if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
@@ -380,5 +397,145 @@ describe("antigravity-console integration", () => {
     const fallback = resolveActiveRate({ model: "Custom Alias", responseModel: "gemini-4-neon" });
     assert.ok(fallback != null);
     assert.equal(fallback.input, 3);
+  });
+
+  it("PluginLeaseController arbitrates priority ownership and yields to legacy marker until removed", () => {
+    const prevPaseo = process.env.PASEO_HOME;
+    const fakePaseo = makeTempDir("paseo-lease-");
+    process.env.PASEO_HOME = fakePaseo;
+    try {
+      const low = new PluginLeaseController({
+        channel: "paseo-session-stats",
+        pluginId: "paseo-session-stats",
+        priority: 50,
+      });
+      const high = new PluginLeaseController({
+        channel: "paseo-session-stats",
+        pluginId: "agy-telemetry",
+        priority: 100,
+      });
+
+      assert.equal(low.start().isOwner, true);
+      assert.equal(high.start().isOwner, true);
+      assert.equal(low.refresh().isOwner, false);
+      assert.equal(low.status().ownerPluginId, "agy-telemetry");
+
+      high.stop();
+      assert.equal(low.refresh().isOwner, true);
+      assert.equal(low.status().ownerPluginId, "paseo-session-stats");
+      low.stop();
+
+      // Legacy pre-lease brake-hook-active marker yields until the old plugin shuts down.
+      const legacyDir = join(fakePaseo, "plugin-data", "paseo-agy-auto-compact");
+      mkdirSync(legacyDir, { recursive: true });
+      const markerPath = join(legacyDir, "brake-hook-active");
+      writeFileSync(markerPath, "1");
+
+      const integrated = new PluginLeaseController({
+        channel: "paseo-agy-auto-compact",
+        pluginId: "agy-telemetry",
+        priority: 100,
+        legacyMarkerFile: "brake-hook-active",
+      });
+      const first = integrated.start();
+      assert.equal(first.isOwner, false);
+      assert.equal(first.legacyExternalActive, true);
+
+      rmSync(markerPath, { force: true });
+      const second = integrated.refresh();
+      assert.equal(second.isOwner, true);
+      assert.equal(second.legacyExternalActive, false);
+      integrated.stop();
+    } finally {
+      if (prevPaseo === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevPaseo;
+    }
+  });
+
+  it("shared/auto-compact helpers parse and format thresholds cleanly", () => {
+    assert.deepEqual(parseThresholdInput("272k"), { tokens: 272_000 });
+    assert.deepEqual(parseThresholdInput("0.5m"), { tokens: 500_000 });
+    assert.deepEqual(parseThresholdInput("320,000"), { tokens: 320_000 });
+    assert.deepEqual(parseThresholdInput("10k"), { errorCode: "out_of_range" });
+    assert.deepEqual(parseThresholdInput(""), { errorCode: "empty" });
+    assert.deepEqual(parseThresholdInput("abc"), { errorCode: "invalid_format" });
+    assert.equal(formatTokensCompact(272_000), "272K");
+    assert.equal(formatTokensCompact(1_000_000), "1M");
+    assert.equal(buildCompactCommand("/compact keep files"), "/compact keep files");
+    assert.equal(buildCompactCommand("keep files"), "/compact keep files");
+  });
+
+  it("standalone sub-plugins register valid RPCs and yield ownership to agy-telemetry", async () => {
+    const prevPaseo = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = makeTempDir("paseo-subplugins-");
+    try {
+      const makeFakeServer = () => {
+        const rpcs = new Map<string, (...args: unknown[]) => unknown>();
+        const server = {
+          registerSettings() {
+            return {
+              read: async () => ({ status: "ready", values: { includeDesktopApp: true, pricingMode: "promo" } }),
+              subscribe: () => () => {},
+            };
+          },
+          handle(contract: { name: string }, handler: (...args: unknown[]) => unknown) {
+            rpcs.set(contract.name, handler);
+            return () => {};
+          },
+          addHook() {
+            return () => {};
+          },
+          registerUsageSource() {
+            return () => {};
+          },
+        };
+        return { server, rpcs };
+      };
+
+      const root = makeFakeServer();
+      const stopRoot = contributeServer(root.server as never);
+
+      const stats = makeFakeServer();
+      const stopStats = contributeSessionStatsServer(stats.server as never);
+      assert.ok(stats.rpcs.has("session-stats.lease"));
+      assert.ok(stats.rpcs.has("agy-telemetry.session-batch"));
+      const statsLeaseWhileRootRunning = stats.rpcs.get("session-stats.lease")!({}) as {
+        isOwner: boolean;
+        ownerPluginId: string | null;
+      };
+      assert.equal(statsLeaseWhileRootRunning.isOwner, false);
+      assert.equal(statsLeaseWhileRootRunning.ownerPluginId, "agy-telemetry");
+
+      const compact = makeFakeServer();
+      const stopCompact = contributeAutoCompactServer(compact.server as never);
+      assert.ok(compact.rpcs.has("status.get"));
+      const compactStatusWhileRootRunning = compact.rpcs.get("status.get")!({}) as {
+        ownership?: { isOwner: boolean; ownerPluginId: string | null };
+      };
+      assert.equal(compactStatusWhileRootRunning.ownership?.isOwner, false);
+      assert.equal(compactStatusWhileRootRunning.ownership?.ownerPluginId, "agy-telemetry");
+
+      // Stop root agy-telemetry -> both standalone sub-plugins should immediately acquire ownership!
+      await stopRoot();
+
+      const statsLeaseAfterRootStop = stats.rpcs.get("session-stats.lease")!({}) as {
+        isOwner: boolean;
+        ownerPluginId: string | null;
+      };
+      assert.equal(statsLeaseAfterRootStop.isOwner, true);
+      assert.equal(statsLeaseAfterRootStop.ownerPluginId, "paseo-session-stats");
+
+      const compactStatusAfterRootStop = compact.rpcs.get("status.get")!({}) as {
+        ownership?: { isOwner: boolean; ownerPluginId: string | null };
+      };
+      assert.equal(compactStatusAfterRootStop.ownership?.isOwner, true);
+      assert.equal(compactStatusAfterRootStop.ownership?.ownerPluginId, "paseo-agy-auto-compact");
+
+      stopStats();
+      stopCompact();
+    } finally {
+      if (prevPaseo === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevPaseo;
+    }
   });
 });

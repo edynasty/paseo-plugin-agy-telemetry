@@ -129,12 +129,14 @@ function SessionStatsBody({
   theme,
   close,
   showHeader = true,
+  standalone = false,
 }: {
   client: PluginClientContext;
   snap: SessionTelemetrySnapshot | null;
   theme: PluginButtonContentProps["theme"];
   close(): void;
   showHeader?: boolean;
+  standalone?: boolean;
 }) {
   const { colors } = theme;
   const settings = telemetryStore.getSettings();
@@ -160,21 +162,23 @@ function SessionStatsBody({
         <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
           正在等待该会话产生模型请求或数据库记录…
         </Text>
-        <Pressable
-          onPress={() => {
-            close();
-            client.openScreen({ screenId: "dashboard", params: { tab: "telemetry" } });
-          }}
-          style={{
-            alignSelf: "flex-start",
-            paddingHorizontal: 10,
-            paddingVertical: 6,
-            borderRadius: 6,
-            backgroundColor: withAlpha(colors.accent, 0.14),
-          }}
-        >
-          <Text style={{ fontSize: 12, fontWeight: "600", color: colors.accent }}>打开完整统计看板 ↗</Text>
-        </Pressable>
+        {!standalone ? (
+          <Pressable
+            onPress={() => {
+              close();
+              client.openScreen({ screenId: "dashboard", params: { tab: "telemetry" } });
+            }}
+            style={{
+              alignSelf: "flex-start",
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+              borderRadius: 6,
+              backgroundColor: withAlpha(colors.accent, 0.14),
+            }}
+          >
+            <Text style={{ fontSize: 12, fontWeight: "600", color: colors.accent }}>打开完整统计看板 ↗</Text>
+          </Pressable>
+        ) : null}
       </View>
     );
   }
@@ -270,7 +274,7 @@ function SessionStatsBody({
               </View>
             ) : null}
           </View>
-          {snap.supportsDashboard ? (
+          {snap.supportsDashboard && !standalone ? (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               {snap.conversationId ? (
                 <Pressable
@@ -900,7 +904,11 @@ function SessionStatsBody({
     );
 }
 
-export function createSessionStatsPopover(client: PluginClientContext) {
+export function createSessionStatsPopover(
+  client: PluginClientContext,
+  options?: { standalone?: boolean },
+) {
+  const standalone = options?.standalone ?? false;
   return function SessionStatsPopover(props: PluginButtonContentProps) {
     const { theme, layout, close } = props;
     useSyncExternalStore(telemetryStore.subscribe, telemetryStore.snapshot);
@@ -916,76 +924,124 @@ export function createSessionStatsPopover(client: PluginClientContext) {
         style={{ width: cardWidth, maxHeight: layout.compact ? 480 : 560 }}
         contentContainerStyle={{ padding: 14 }}
       >
-        <SessionStatsBody client={client} snap={snap} theme={theme} close={close} showHeader />
+        <SessionStatsBody
+          client={client}
+          snap={snap}
+          theme={theme}
+          close={close}
+          showHeader
+          standalone={standalone}
+        />
       </ScrollView>
     );
   };
 }
 
-export function createSessionStatsComposerItem(client: PluginClientContext) {
-  return function SessionStatsComposerItem({ theme, layout }: PluginComposerItemProps) {
-    const { colors } = theme;
-    const composer = useComposer();
-    useSyncExternalStore(telemetryStore.subscribe, telemetryStore.snapshot);
-    const settings = telemetryStore.getSettings();
+export function resolveComposerSessionSnapshot(
+  client: PluginClientContext,
+  composer: ReturnType<typeof useComposer>,
+): SessionTelemetrySnapshot | null {
+  if (composer.context !== "agent") return null;
+  const rawMetaId = composer.agent.metadata[AGENT_ID_METADATA_KEY];
+  const metaAgentId = typeof rawMetaId === "string" && rawMetaId.length > 0 ? rawMetaId : null;
+  return (
+    (metaAgentId ? telemetryStore.getSession(metaAgentId) : null) ??
+    telemetryStore.resolveComposerSession(composer, (id) => client.composers({ agentId: id }))
+  );
+}
 
-    if (composer.context !== "agent" || !settings.showSpeedPill || settings.speedPillPlacement !== "composer") {
-      return null;
-    }
+export interface SessionStatsBottomTriggerProps extends PluginComposerItemProps {
+  client: PluginClientContext;
+  splitPosition?: "right" | "solo";
+  standalone?: boolean;
+}
 
-    const rawMetaId = composer.agent.metadata[AGENT_ID_METADATA_KEY];
-    const metaAgentId = typeof rawMetaId === "string" && rawMetaId.length > 0 ? rawMetaId : null;
-    const snap =
-      (metaAgentId ? telemetryStore.getSession(metaAgentId) : null) ??
-      telemetryStore.resolveComposerSession(composer, (id) => client.composers({ agentId: id }));
+export function SessionStatsBottomTrigger({
+  client,
+  theme,
+  layout,
+  splitPosition = "solo",
+  standalone = false,
+}: SessionStatsBottomTriggerProps) {
+  const { colors } = theme;
+  const composer = useComposer();
+  useSyncExternalStore(telemetryStore.subscribe, telemetryStore.snapshot);
+  const settings = telemetryStore.getSettings();
 
-    if (!snap) return null;
+  if (composer.context !== "agent" || !settings.showSpeedPill || settings.speedPillPlacement !== "composer") {
+    return null;
+  }
 
-    const label = formatSpeedTriggerLabel({ ...snap, tokenUnit: settings.tokenUnit }, "composer");
-    if (!label) return null;
+  const snap = resolveComposerSessionSnapshot(client, composer);
+  if (!snap) return null;
 
-    const title = formatSpeedTriggerTitle({ ...snap, tokenUnit: settings.tokenUnit });
-    const popoverKey = `telemetry-speed:${snap.agentId}`;
-    const compactSheet = isSheetLayout(layout);
+  const label = formatSpeedTriggerLabel({ ...snap, tokenUnit: settings.tokenUnit }, "composer");
+  if (!label) return null;
 
-    return (
-      <BottomPopover
-        popoverKey={popoverKey}
+  const title = formatSpeedTriggerTitle({ ...snap, tokenUnit: settings.tokenUnit });
+  const popoverKey = `telemetry-speed:${snap.agentId}`;
+  const compactSheet = isSheetLayout(layout);
+
+  const splitTriggerOverrides =
+    splitPosition === "right"
+      ? {
+          borderTopLeftRadius: 0,
+          borderBottomLeftRadius: 0,
+          borderTopRightRadius: 7,
+          borderBottomRightRadius: 7,
+          paddingHorizontal: 7,
+        }
+      : {};
+
+  return (
+    <BottomPopover
+      popoverKey={popoverKey}
+      theme={theme}
+      layout={layout}
+      preferredWidth={336}
+      contentPadding={14}
+      contentGap={6}
+      title={snap.providerLabel && snap.providerLabel !== "AGY" ? `会话统计 · ${snap.providerLabel}` : "会话统计"}
+      icon={<Icon name="Activity" size={16} color={colors.accent} />}
+      accessibilityLabel={title}
+      closeLabel="关闭"
+      triggerStyle={() => splitTriggerOverrides}
+      trigger={() => (
+        <>
+          <Icon name="Activity" size={14} color={colors.accent} />
+          <Text
+            numberOfLines={1}
+            style={{
+              fontSize: 12,
+              fontWeight: "500",
+              color: colors.foreground,
+              ...TABULAR_NUMS,
+            }}
+          >
+            {label}
+          </Text>
+        </>
+      )}
+    >
+      <SessionStatsBody
+        client={client}
+        snap={snap}
         theme={theme}
-        layout={layout}
-        preferredWidth={336}
-        contentPadding={14}
-        contentGap={6}
-        title={snap.providerLabel && snap.providerLabel !== "AGY" ? `会话统计 · ${snap.providerLabel}` : "会话统计"}
-        icon={<Icon name="Activity" size={16} color={colors.accent} />}
-        accessibilityLabel={title}
-        closeLabel="关闭"
-        trigger={() => (
-          <>
-            <Icon name="Activity" size={14} color={colors.accent} />
-            <Text
-              numberOfLines={1}
-              style={{
-                fontSize: 12,
-                fontWeight: "500",
-                color: colors.foreground,
-                ...TABULAR_NUMS,
-              }}
-            >
-              {label}
-            </Text>
-          </>
-        )}
-      >
-        <SessionStatsBody
-          client={client}
-          snap={snap}
-          theme={theme}
-          close={() => closePopover(popoverKey)}
-          showHeader={!compactSheet}
-        />
-      </BottomPopover>
-    );
+        close={() => closePopover(popoverKey)}
+        showHeader={!compactSheet}
+        standalone={standalone}
+      />
+    </BottomPopover>
+  );
+}
+
+export function createSessionStatsComposerItem(
+  client: PluginClientContext,
+  options?: { standalone?: boolean },
+) {
+  const standalone = options?.standalone ?? false;
+  return function SessionStatsComposerItem(props: PluginComposerItemProps) {
+    return <SessionStatsBottomTrigger {...props} client={client} standalone={standalone} />;
   };
 }
 

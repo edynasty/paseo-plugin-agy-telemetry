@@ -5,15 +5,20 @@ import {
   useTranslation,
   type PluginComposerItemProps,
 } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
+import {
+  THRESHOLD_PRESETS,
+  formatTokensCompact,
+} from "../../../shared/auto-compact";
 import {
   AGENT_ID_METADATA_KEY,
   agentTelemetryRpc,
   isAntigravityProvider,
 } from "../../../shared/console/contracts";
+import { useAutoCompact } from "../../auto-compact-query";
 import { resolveConsoleTheme } from "../consoleThemes";
 import { contextStore } from "../context";
 import { errorMessage, messages } from "../messages";
@@ -31,14 +36,23 @@ import {
 } from "./contextLogic";
 import { closePopover, usePopoverOpen } from "./popoverState";
 
-export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
+export interface AgentContextItemProps extends PluginComposerItemProps {
+  splitPosition?: "left" | "solo";
+}
+
+export function AgentContextItem({ theme, layout, splitPosition = "solo" }: AgentContextItemProps) {
   const { colors } = theme;
   const composer = useComposer();
   const { data } = useAccounts();
   const { t, locale } = useTranslation(messages);
+  const toast = useToast();
   const observation = useObservation();
   const rawAgentId = composer.agent.metadata[AGENT_ID_METADATA_KEY];
   const agentId = typeof rawAgentId === "string" && rawAgentId.length > 0 ? rawAgentId : null;
+  const isAgyAgent =
+    composer.context === "agent" &&
+    isAntigravityProvider(composer.agent.provider) &&
+    Boolean(agentId);
   const agentModel = useAgent(agentId ?? "", (agent) => agent.model);
   useSyncExternalStore(contextStore.subscribe, contextStore.snapshot);
   const popoverKey = agentId ? `context:${agentId}` : "context:none";
@@ -50,6 +64,9 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
     enabled: open && Boolean(agentId),
     refetchInterval: open ? 5000 : false,
   });
+  const autoCompact = useAutoCompact(isAgyAgent);
+  const [savingCompact, setSavingCompact] = useState(false);
+  const [installingHook, setInstallingHook] = useState(false);
   const [now, setNow] = useState(Date.now);
   // The "Paseo injected" explanation shows as a floating card while hovered (desktop) or toggled (touch).
   const [hintHovered, setHintHovered] = useState(false);
@@ -66,39 +83,45 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
     return () => clearInterval(timer);
   }, [open]);
 
-  if (composer.context !== "agent" || !isAntigravityProvider(composer.agent.provider) || !agentId) {
+  if (!isAgyAgent || !agentId) {
     return null;
   }
   const native = contextStore.isNative(agentId);
   const usage = contextStore.get(agentId);
-  if (!data || data.hiddenUi.context || (native && data.hiddenUi.nativeContext) || !usage) {
+  const acState = autoCompact.data ?? null;
+  if (!data || data.hiddenUi.context || (native && data.hiddenUi.nativeContext)) {
+    return null;
+  }
+  if (!usage && !acState) {
     return null;
   }
 
   const telemetry = telemetryQuery.data ?? null;
-  const snapshot = resolveContextPopoverSnapshot(usage, telemetry);
-  const used = snapshot.used;
-  const size = snapshot.size;
-  const sizeSource = snapshot.sizeSource;
+  const snapshot = usage ? resolveContextPopoverSnapshot(usage, telemetry) : null;
+  const used = snapshot?.used ?? 0;
+  const size = snapshot?.size ?? null;
+  const sizeSource = snapshot?.sizeSource ?? null;
 
-  const triggerStatus = getContextStatus(usage, locale);
-  const detailStatus = getContextStatus(
-    {
-      used,
-      size,
-      sizeSource,
-      compactedSinceLastCall: snapshot.compactedSinceLastCall,
-    },
-    locale,
-  );
-  const fraction = detailStatus.fraction;
-  const tone = detailStatus.tone;
-  const nearCompaction = detailStatus.nearCompaction;
+  const triggerStatus = usage ? getContextStatus(usage, locale) : null;
+  const detailStatus = snapshot
+    ? getContextStatus(
+        {
+          used,
+          size,
+          sizeSource,
+          compactedSinceLastCall: snapshot.compactedSinceLastCall,
+        },
+        locale,
+      )
+    : null;
+  const fraction = detailStatus?.fraction ?? null;
+  const tone = detailStatus?.tone ?? "neutral";
+  const nearCompaction = detailStatus?.nearCompaction ?? false;
 
   const triggerToneColor =
-    triggerStatus.tone === "danger"
+    triggerStatus?.tone === "danger"
       ? colors.statusDanger
-      : triggerStatus.tone === "warning"
+      : triggerStatus?.tone === "warning"
         ? colors.statusWarning
         : null;
 
@@ -110,7 +133,7 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
     tint(colors.foregroundMuted, 0.7),
   ];
 
-  const categories = snapshot.breakdown
+  const categories = snapshot?.breakdown
     ? normalizeContextBreakdown(snapshot.breakdown)
     : null;
   const hasPaseoInjected = Boolean(categories?.some((cat) => cat.isPaseoInjected));
@@ -122,10 +145,10 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
   const barDenominator =
     size && size > 0 ? Math.max(size, used) : shareDenominator;
 
-  const compactionsCount = snapshot.compactionsCount;
-  const lastAfterRequests = snapshot.lastAfterRequests;
+  const compactionsCount = snapshot?.compactionsCount ?? 0;
+  const lastAfterRequests = snapshot?.lastAfterRequests ?? null;
 
-  const modelTitle = snapshot.modelLabel ?? agentModel ?? composer.agent.model ?? null;
+  const modelTitle = snapshot?.modelLabel ?? agentModel ?? composer.agent.model ?? null;
 
   const sourceHint =
     sizeSource === "limit"
@@ -134,12 +157,61 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
         ? t("context.sourceAgy")
         : t("context.sourceModel");
 
+  const acConfig = acState?.config ?? null;
+  const acStatus = acState?.status ?? null;
+  const thresholdLabel = acConfig ? formatTokensCompact(acConfig.thresholdTokens) : null;
+  const isCustomThreshold =
+    acConfig != null &&
+    !THRESHOLD_PRESETS.some((preset) => preset.tokens === acConfig.thresholdTokens);
+
+  const handleSelectThreshold = async (nextTokens: number | null) => {
+    if (savingCompact) return;
+    setSavingCompact(true);
+    try {
+      if (nextTokens === null) {
+        await autoCompact.save({ enabled: false });
+        toast.show("自动压缩已暂停", { variant: "info" });
+      } else {
+        await autoCompact.save({ enabled: true, thresholdTokens: nextTokens });
+        toast.show(`自动压缩阈值已设为 ${formatTokensCompact(nextTokens)}`, { variant: "success" });
+      }
+    } catch (reason) {
+      toast.error(errorMessage(reason));
+    } finally {
+      setSavingCompact(false);
+    }
+  };
+
+  const handleInstallHook = async () => {
+    if (installingHook) return;
+    setInstallingHook(true);
+    try {
+      const res = await autoCompact.installHook();
+      toast.show(res.message, { variant: res.hookInstalled ? "success" : "error" });
+    } catch (reason) {
+      toast.error(errorMessage(reason));
+    } finally {
+      setInstallingHook(false);
+    }
+  };
+
+  const splitTriggerOverrides =
+    splitPosition === "left"
+      ? {
+          borderTopRightRadius: 0,
+          borderBottomRightRadius: 0,
+          borderTopLeftRadius: Math.max(0, radius.md - 1),
+          borderBottomLeftRadius: Math.max(0, radius.md - 1),
+          paddingHorizontal: 7,
+        }
+      : {};
+
   return (
     <BottomPopover
       popoverKey={popoverKey}
       theme={theme}
       layout={layout}
-      preferredWidth={352}
+      preferredWidth={356}
       title={t("bottom.context.title")}
       icon={
         <Icon
@@ -150,16 +222,17 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
       }
       accessibilityLabel={t("bottom.context.title")}
       closeLabel={t("dialog.close")}
-      triggerStyle={({ open: isOpen }) =>
-        triggerStatus.nearCompaction
+      triggerStyle={({ open: isOpen }) => ({
+        ...splitTriggerOverrides,
+        ...(triggerStatus?.nearCompaction
           ? {
               backgroundColor: tint(
                 colors.statusDanger,
                 isOpen ? 0.18 : 0.12,
               ),
             }
-          : {}
-      }
+          : {}),
+      })}
       trigger={() => (
         <>
           <Icon
@@ -167,51 +240,68 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
             size={14}
             color={triggerToneColor ?? colors.foregroundMuted}
           />
-          <Text
-            numberOfLines={1}
-            style={{
-              ...font.small,
-              ...tabular,
-              fontWeight: triggerStatus.nearCompaction ? "600" : "400",
-              color: triggerToneColor ?? colors.foreground,
-            }}
-          >
-            {triggerStatus.usedText}
-          </Text>
-          {triggerStatus.pctText ? (
+          {triggerStatus ? (
+            <>
+              <Text
+                numberOfLines={1}
+                style={{
+                  ...font.small,
+                  ...tabular,
+                  fontWeight: triggerStatus.nearCompaction ? "600" : "400",
+                  color: triggerToneColor ?? colors.foreground,
+                }}
+              >
+                {acConfig?.enabled && thresholdLabel
+                  ? `${triggerStatus.usedText}/${thresholdLabel}`
+                  : triggerStatus.usedText}
+              </Text>
+              {triggerStatus.pctText ? (
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    ...font.small,
+                    ...tabular,
+                    fontWeight: triggerStatus.nearCompaction ? "600" : "400",
+                    color: triggerToneColor ?? colors.foregroundMuted,
+                  }}
+                >
+                  {`· ${triggerStatus.pctText}`}
+                </Text>
+              ) : null}
+              {triggerStatus.compacted ? (
+                <View
+                  style={{
+                    paddingHorizontal: 5,
+                    paddingVertical: 1,
+                    borderRadius: radius.sm,
+                    backgroundColor: tint(colors.accent, 0.14),
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 10,
+                      lineHeight: 14,
+                      fontWeight: "600",
+                      color: colors.accent,
+                    }}
+                  >
+                    {t("bottom.context.compactedTag")}
+                  </Text>
+                </View>
+              ) : null}
+            </>
+          ) : (
             <Text
               numberOfLines={1}
               style={{
                 ...font.small,
                 ...tabular,
-                fontWeight: triggerStatus.nearCompaction ? "600" : "400",
-                color: triggerToneColor ?? colors.foregroundMuted,
+                color: acConfig?.enabled ? colors.foreground : colors.foregroundMuted,
               }}
             >
-              {`· ${triggerStatus.pctText}`}
+              {acConfig?.enabled && thresholdLabel ? thresholdLabel : "自动压缩已关"}
             </Text>
-          ) : null}
-          {triggerStatus.compacted ? (
-            <View
-              style={{
-                paddingHorizontal: 5,
-                paddingVertical: 1,
-                borderRadius: radius.sm,
-                backgroundColor: tint(colors.accent, 0.14),
-              }}
-            >
-              <Text
-                style={{
-                  fontSize: 10,
-                  lineHeight: 14,
-                  fontWeight: "600",
-                  color: colors.accent,
-                }}
-              >
-                {t("bottom.context.compactedTag")}
-              </Text>
-            </View>
-          ) : null}
+          )}
         </>
       )}
       header={
@@ -278,7 +368,7 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
               minWidth: 0,
             }}
           >
-            {snapshot.updatedAt
+            {snapshot?.updatedAt
               ? `${t("bottom.context.footerNote")} · ${relative(snapshot.updatedAt, now, locale)}`
               : t("bottom.context.footerNote")}
           </Text>
@@ -287,7 +377,7 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
             style={{ flexShrink: 0 }}
             onPress={() => {
               closePopover(popoverKey);
-              observation?.openAccountsScreen(snapshot.conversationId);
+              observation?.openAccountsScreen(snapshot?.conversationId ?? null);
             }}
           >
             <Text
@@ -350,7 +440,7 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
         </Callout>
       ) : null}
 
-      {snapshot.compactedSinceLastCall ? (
+      {snapshot?.compactedSinceLastCall ? (
         <Callout
           colors={colors}
           tone="accent"
@@ -359,6 +449,7 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
         />
       ) : null}
 
+      {snapshot ? (
       <View style={{ gap: 6 }}>
         <Text style={{ ...font.overline, color: colors.foregroundMuted }}>
           {upper(
@@ -428,6 +519,11 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
           </Text>
         ) : null}
       </View>
+      ) : (
+        <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
+          首轮模型请求完成后将显示上下文窗口明细。
+        </Text>
+      )}
 
       {telemetryQuery.error ? (
         <Callout
@@ -583,7 +679,7 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
             </View>
           ) : null}
         </View>
-      ) : snapshot.fallbackUsage ? (
+      ) : snapshot?.fallbackUsage ? (
         <View
           style={{
             gap: space.sm,
@@ -656,6 +752,138 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
               tone="accent"
               label={t("bottom.context.compactedCountBadge", { count: compactionsCount })}
             />
+          </View>
+        </View>
+      ) : null}
+
+      {acConfig && acStatus ? (
+        <View
+          style={{
+            gap: space.sm,
+            paddingTop: space.md,
+            borderTopWidth: 1,
+            borderTopColor: colors.border,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Text style={{ ...font.overline, color: colors.foregroundMuted }}>
+                自动压缩阈值
+              </Text>
+              <Badge
+                colors={colors}
+                tone={acConfig.enabled ? "accent" : "neutral"}
+                label={acConfig.enabled && thresholdLabel ? thresholdLabel : "已暂停"}
+              />
+            </View>
+            {!acStatus.ownership.isOwner ? (
+              <Text numberOfLines={1} style={{ fontSize: 10, color: colors.foregroundMuted }}>
+                独立插件执行 · 配置共享
+              </Text>
+            ) : null}
+          </View>
+
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {THRESHOLD_PRESETS.map((preset) => {
+              const selected = acConfig.enabled && acConfig.thresholdTokens === preset.tokens;
+              return (
+                <Pressable
+                  key={preset.id}
+                  accessibilityRole="button"
+                  disabled={savingCompact}
+                  onPress={() => void handleSelectThreshold(preset.tokens)}
+                  style={{
+                    paddingHorizontal: 8,
+                    paddingVertical: 4,
+                    borderRadius: radius.sm,
+                    borderWidth: 1,
+                    borderColor: selected ? colors.accent : colors.border,
+                    backgroundColor: selected ? tint(colors.accent, 0.14) : "transparent",
+                    opacity: savingCompact ? 0.5 : 1,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: selected ? "600" : "500",
+                      ...tabular,
+                      color: selected ? colors.accent : colors.foreground,
+                    }}
+                  >
+                    {preset.recommended ? `${preset.shortLabel} 推荐` : preset.shortLabel}
+                  </Text>
+                </Pressable>
+              );
+            })}
+            {isCustomThreshold && acConfig.enabled && thresholdLabel ? (
+              <View
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                  borderRadius: radius.sm,
+                  borderWidth: 1,
+                  borderColor: colors.accent,
+                  backgroundColor: tint(colors.accent, 0.14),
+                }}
+              >
+                <Text style={{ fontSize: 11, fontWeight: "600", ...tabular, color: colors.accent }}>
+                  {`自定义 ${thresholdLabel}`}
+                </Text>
+              </View>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              disabled={savingCompact}
+              onPress={() => void handleSelectThreshold(null)}
+              style={{
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+                borderRadius: radius.sm,
+                borderWidth: 1,
+                borderColor: !acConfig.enabled ? colors.statusWarning : colors.border,
+                backgroundColor: !acConfig.enabled ? tint(colors.statusWarning, 0.14) : "transparent",
+                opacity: savingCompact ? 0.5 : 1,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: !acConfig.enabled ? "600" : "500",
+                  color: !acConfig.enabled ? colors.statusWarning : colors.foregroundMuted,
+                }}
+              >
+                关闭
+              </Text>
+            </Pressable>
+          </View>
+
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted, flex: 1 }}>
+              {[
+                acConfig.nativeAutoCompact && acStatus.nativeOverrideSupported ? "原生覆盖" : null,
+                acConfig.midTurnBrake ? (acStatus.hookInstalled ? "中途刹车" : "未装刹车Hook") : null,
+                acConfig.endOfTurnCompact ? "回合末兜底" : null,
+              ]
+                .filter(Boolean)
+                .join(" · ") || "所有策略已关闭"}
+            </Text>
+            {acConfig.midTurnBrake && !acStatus.hookInstalled ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={installingHook}
+                onPress={() => void handleInstallHook()}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                  borderRadius: radius.sm,
+                  backgroundColor: tint(colors.accent, 0.14),
+                }}
+              >
+                <Text style={{ fontSize: 11, fontWeight: "600", color: colors.accent }}>
+                  {installingHook ? "安装中…" : "安装 Hook"}
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
         </View>
       ) : null}

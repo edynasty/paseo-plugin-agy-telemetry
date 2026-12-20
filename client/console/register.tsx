@@ -24,7 +24,6 @@ import {
 } from "../../shared/console/contracts";
 import { observeAgents, type AgentObservation } from "./agents";
 import { ARTIFACTS_PANEL_ID, artifactsAttachmentSource, createArtifactsView } from "./artifacts";
-import { AgentContextItem } from "./bottom/ContextItem";
 import { ObservationContext } from "./bottom/ObservationContext";
 import { ComposerAccount } from "./composer";
 import { errorMessage, messages } from "./messages";
@@ -62,15 +61,6 @@ export function registerAntigravityConsoleClient(client: PluginClientContext): R
       <AccountsClientContext.Provider value={client}>
         <ObservationContext.Provider value={observation}>
           <ComposerAccount {...props} />
-        </ObservationContext.Provider>
-      </AccountsClientContext.Provider>
-    );
-  }
-  function ContextComposerItem(props: PluginComposerItemProps) {
-    return (
-      <AccountsClientContext.Provider value={client}>
-        <ObservationContext.Provider value={observation}>
-          <AgentContextItem {...props} />
         </ObservationContext.Provider>
       </AccountsClientContext.Provider>
     );
@@ -161,7 +151,6 @@ export function registerAntigravityConsoleClient(client: PluginClientContext): R
       onSelect: ({ openPanel }) => openPanel(ARTIFACTS_PANEL_ID),
     }),
     client.addComposerItem({ id: "account", Component: AccountComposerItem }),
-    client.addComposerItem({ id: "context", Component: ContextComposerItem }),
     client.addAttachmentSource(artifactsAttachmentSource),
     client.addTimelineRenderer({ kind: FALLBACK_TIMELINE_KIND, version: 1, schema: fallbackEventSchema, Component: FallbackNote }),
     client.addTimelineRenderer({ kind: SUBAGENT_TIMELINE_KIND, version: 1, schema: subagentCardSchema, Component: subagents.SubagentCardRow }),

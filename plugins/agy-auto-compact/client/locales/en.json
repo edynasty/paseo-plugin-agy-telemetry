@@ -1,0 +1,160 @@
+{
+  "nav": {
+    "settingsTitle": "Context limits",
+    "commandTitle": "AGY context limit settings"
+  },
+  "presets": {
+    "128k": {
+      "label": "128K",
+      "description": "Lightweight and fast with lowest token usage"
+    },
+    "200k": {
+      "label": "200K",
+      "description": "Balanced for everyday development"
+    },
+    "250k": {
+      "label": "250K",
+      "description": "Comfortable headroom before 272K"
+    },
+    "272k": {
+      "label": "272K (Recommended)",
+      "description": "Recommended balance of context capacity, quality, and speed before long-context degradation"
+    },
+    "400k": {
+      "label": "400K",
+      "description": "Medium-to-large refactors with fewer mid-turn compactions"
+    },
+    "512k": {
+      "label": "512K",
+      "description": "Extended-context tasks"
+    }
+  },
+  "cooldown": {
+    "30s": "30 seconds",
+    "60s": "60 seconds",
+    "90s": "90 seconds (Recommended)",
+    "3m": "3 minutes",
+    "5m": "5 minutes"
+  },
+  "composer": {
+    "title": "Context compact limit",
+    "customLabel": "{{threshold}} (Custom)",
+    "customDescription": "{{exact}} tokens",
+    "offLabel": "Disable auto-compact",
+    "offDescription": "Pause automatic /compact and use AGY default behavior",
+    "toastPaused": "AGY auto-compact paused",
+    "toastThresholdSet": "AGY auto-compact threshold set to {{threshold}}"
+  },
+  "settings": {
+    "errorSectionTitle": "AGY context settings",
+    "loadErrorLabel": "Failed to load settings",
+    "retry": "Retry",
+    "invalidLabel": "Saved settings are invalid",
+    "resetDefaultShort": "Reset to defaults (272K)",
+    "toastResetSuccess": "Defaults restored (272K)",
+    "saveFailed": "Save failed: {{error}}",
+    "summary": {
+      "sectionTitle": "Active configuration",
+      "eyebrow": "AGY auto-compact context limit",
+      "paused": "Paused",
+      "exactMetric": "{{used}} / 1,048,576 tokens ({{pct}}%)",
+      "statusActive": "Active",
+      "statusOff": "Off",
+      "legendMin": "50K",
+      "legendRecommended": "272K recommended",
+      "legendMax": "1M window"
+    },
+    "threshold": {
+      "sectionTitle": "Context threshold",
+      "enableLabel": "Enable auto-compact",
+      "enableHint": "Automatically trigger native AGY /compact at the threshold; disable to use AGY defaults",
+      "toastEnabled": "AGY auto-compact enabled ({{threshold}})",
+      "toastDisabled": "AGY auto-compact paused",
+      "presetsLabel": "Quick presets",
+      "presetsHint": "Takes effect immediately and syncs to both the Paseo plugin and the AGY mid-turn brake hook",
+      "presetAccessibility": "Set context threshold to {{label}}",
+      "toastPresetChanged": "Context threshold switched to {{threshold}}",
+      "customLabel": "Custom threshold (tokens)",
+      "customHint": "Accepts exact integers or k/m suffixes such as 240000, 250k, or 272K (range 50K to 1M)",
+      "customPlaceholder": "e.g. 272000 or 250k",
+      "applyButton": "Apply threshold",
+      "applyAccessibility": "Apply custom context threshold",
+      "toastCustomApplied": "Context threshold set to {{threshold}} ({{exact}} tokens)",
+      "errorEmpty": "Enter a context threshold, such as 250k or 272000",
+      "errorFormat": "Invalid format. Enter a number or k/m suffix, such as 250k or 272000",
+      "errorRange": "Threshold must be between {{min}} ({{minExact}}) and {{max}} ({{maxExact}})"
+    },
+    "strategy": {
+      "sectionTitle": "Trigger strategy",
+      "nativeLabel": "Native seamless auto-compact (AGY >= 1.5.32)",
+      "nativeHint": "Injects AGY_CLI_AUTO_COMPACT_OVERRIDE when opening or resuming AGY sessions so AGY compacts seamlessly mid-turn without interrupting the turn or requiring hooks.json",
+      "toastNativeOn": "Native seamless auto-compact enabled (applies to newly opened or resumed sessions)",
+      "toastNativeOff": "Native seamless auto-compact disabled",
+      "midTurnLabel": "Mid-turn brake, compact, and auto-resume",
+      "midTurnHint": "When multi-step tool execution exceeds the threshold mid-turn, pause safely between steps, compact, and resume the task",
+      "toastMidTurnOn": "Mid-turn brake enabled",
+      "toastMidTurnOff": "Mid-turn brake disabled",
+      "endOfTurnLabel": "End-of-turn fallback compact",
+      "endOfTurnHint": "When a completed turn finishes above the threshold, automatically send /compact to free space for the next turn",
+      "toastEndOfTurnOn": "End-of-turn fallback compact enabled",
+      "toastEndOfTurnOff": "End-of-turn fallback compact disabled",
+      "cooldownLabel": "Anti-loop cooldown",
+      "cooldownHint": "Minimum interval before the same session can trigger automatic compaction again",
+      "toastCooldownUpdated": "Cooldown updated"
+    },
+    "prompts": {
+      "sectionTitle": "Custom compact prompts & reset",
+      "resumeLabel": "Mid-turn compact & resume prompt",
+      "resumeHint": "Sent after a mid-turn brake; may start with /compact or body text only (normalized to a single /compact prefix)",
+      "resumeAccessibility": "Prompt for mid-turn compact and resume",
+      "endLabel": "End-of-turn compact prompt (optional)",
+      "endHint": "Sent when a normal turn finishes above the threshold; leave blank to send plain /compact without extra resume instructions",
+      "endAccessibility": "Prompt for end-of-turn compact",
+      "endPlaceholder": "Leave blank to send plain /compact",
+      "conflictError": "This prompt was updated elsewhere. Copy your draft first, then choose Load saved prompts.",
+      "fillMinimalButton": "Minimal resume",
+      "fillDefaultButton": "Fill default prompt",
+      "saveButton": "Save prompts",
+      "saveAccessibility": "Save compact prompts",
+      "toastSaved": "Compact prompts saved",
+      "loadSavedLabel": "Load saved prompts",
+      "loadSavedHint": "Discard only the drafts that conflict with updates from another window",
+      "loadSavedAction": "Load",
+      "resetAllLabel": "Reset all settings to defaults",
+      "resetAllHint": "Restore the 272K threshold, default compact prompt, and recommended strategy",
+      "resetAllAction": "Reset defaults"
+    },
+    "howItWorks": {
+      "sectionTitle": "How it works",
+      "step1Title": "1. Native seamless compaction (AGY >= 1.5.32)",
+      "step1Body": "When opening or resuming an AGY session, the plugin injects AGY_CLI_AUTO_COMPACT_OVERRIDE via agent.open.before so agy acp compacts natively at your threshold without stopping the turn or inserting /compact messages.",
+      "step2Title": "2. Mid-turn brake fallback (AGY PreInvocation hook)",
+      "step2Body": "On older AGY versions, when native mode is disabled, or when you lower the threshold mid-session, the PreInvocation hook pauses cleanly between steps and Paseo sends /compact to resume. When native mode is active, braking defers by +32K headroom to avoid colliding.",
+      "step3Title": "3. End-of-turn fallback and safeguards",
+      "step3Body": "If a turn ends normally above the threshold without compacting, Paseo sends /compact for the next turn. Separate short unconsumed-brake cooldown and full compact cooldown prevent loops, stale state files are pruned on startup, and disabling the plugin disarms the hook."
+    },
+    "status": {
+      "sectionTitle": "Runtime status",
+      "nativeLabel": "Native override (AGY_CLI_AUTO_COMPACT_OVERRIDE)",
+      "nativeHint": "Applies automatically to newly opened or resumed AGY >= 1.5.32 sessions",
+      "nativeActive": "AGY {{version}} · Active",
+      "nativeUnsupported": "AGY {{version}} · Requires >= 1.5.32 (brake fallback)",
+      "nativeUnknown": "Version undetected (env injected with brake fallback)",
+      "nativeDisabled": "Disabled",
+      "hookLabel": "AGY PreInvocation hook",
+      "hookNotInstalledHint": "Not detected in {{path}}. Mid-turn braking will not trigger until installed.",
+      "hookInstalling": "Installing...",
+      "hookInstallAction": "Install hook",
+      "hookChecking": "Checking...",
+      "hookInstalled": "Installed",
+      "hookUnknown": "Unknown",
+      "lastCompactLabel": "Last auto-compact",
+      "loading": "Loading...",
+      "neverTriggered": "Not triggered yet",
+      "syncedConfigLabel": "Synced hook config",
+      "toastHookInstalled": "AGY PreInvocation hook installed. Active immediately for Paseo-managed AGY sessions.",
+      "toastHookAlreadyInstalled": "AGY PreInvocation hook is already installed.",
+      "toastHookScriptMissing": "Hook script not found at {{path}}"
+    }
+  }
+}
