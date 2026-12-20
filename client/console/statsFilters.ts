@@ -12,11 +12,9 @@ export function signedInDefaultProfileEmail(slots: readonly Slot[]): string | nu
     ?.email?.trim().toLowerCase() || null;
 }
 
-export function initialAccountFilter(slots: readonly Slot[]): AccountFilter {
-  const system = slots.find(slot => slot.kind === "system" && slot.status === "signed-in");
-  const activeEmail = system?.email?.trim().toLowerCase() || signedInDefaultProfileEmail(slots);
+export function initialAccountFilter(_slots: readonly Slot[]): AccountFilter {
   return {
-    accountId: slots.length > 1 ? activeEmail : null,
+    accountId: null,
     userPickedAccount: false,
     observedAt: -1,
   };
@@ -28,11 +26,10 @@ type Action =
 
 export function updateAccountFilter(state: AccountFilter, action: Action): AccountFilter {
   if (action.type === "pick") return { ...state, accountId: action.accountId, userPickedAccount: true };
-  // Switching a query key can return a cached observation from before the latest login switch.
+  // Default to "all accounts" (null) unless the user explicitly picked one.
   if (state.userPickedAccount || action.observedAt < state.observedAt) return state;
-  const accountId = action.multiple ? action.activeEmail : null;
-  if (state.accountId === accountId && state.observedAt === action.observedAt) return state;
-  return { accountId, userPickedAccount: false, observedAt: action.observedAt };
+  if (state.accountId === null && state.observedAt === action.observedAt) return state;
+  return { accountId: null, userPickedAccount: false, observedAt: action.observedAt };
 }
 
 /** Weekly reset times belong to a specific login. Keep previous figures on screen but wait for its new period. */

@@ -10,7 +10,11 @@ import { antigravityBrandMark, antigravityLogoSvg } from "./client/console/logo"
 import { messages } from "./client/console/messages";
 import { registerAntigravityConsoleClient } from "./client/console/register";
 import { AccountsClientContext } from "./client/console/useAccounts";
-import { ContextBreakdownPopover, createSessionStatsPopover } from "./client/session-popover";
+import {
+  ContextBreakdownPopover,
+  createSessionStatsComposerItem,
+  createSessionStatsPopover,
+} from "./client/session-popover";
 import { telemetryStore } from "./client/store";
 import { UNIFIED_SCREEN_ID, UNIFIED_SETTINGS_ID, UNIFIED_TAB_PARAM } from "./client/unified-navigation";
 import { UnifiedConsoleScreen } from "./client/unified-screen";
@@ -33,6 +37,7 @@ function ConsoleSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProp
 export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
   const SessionStatsPopover = createSessionStatsPopover(client);
+  const SessionStatsComposerItem = createSessionStatsComposerItem(client);
   const consoleReg = registerAntigravityConsoleClient(client);
   cleanups.push(consoleReg.dispose);
 
@@ -119,6 +124,13 @@ export default function contribute(client: PluginClientContext) {
           },
         });
       },
+    }),
+  );
+
+  cleanups.push(
+    client.addComposerItem({
+      id: "speed",
+      Component: SessionStatsComposerItem,
     }),
   );
 

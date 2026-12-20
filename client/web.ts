@@ -299,3 +299,237 @@ export function WebDonutChart(props: {
     ...circles,
   );
 }
+
+/** Fritsch-Carlson monotone cubic spline (Recharts-style smooth curve with zero baseline overshoot). */
+function monotoneCubicSpline(points: readonly ChartPointXY[]): string {
+  const n = points.length;
+  if (n === 0) return "";
+  if (n === 1) return `M ${points[0].x.toFixed(2)} ${points[0].y.toFixed(2)}`;
+  if (n === 2) {
+    return `M ${points[0].x.toFixed(2)} ${points[0].y.toFixed(2)} L ${points[1].x.toFixed(2)} ${points[1].y.toFixed(2)}`;
+  }
+
+  const dx: number[] = [];
+  const dy: number[] = [];
+  const slopes: number[] = [];
+  for (let i = 0; i < n - 1; i++) {
+    const dxi = Math.max(1e-6, points[i + 1].x - points[i].x);
+    const dyi = points[i + 1].y - points[i].y;
+    dx.push(dxi);
+    dy.push(dyi);
+    slopes.push(dyi / dxi);
+  }
+
+  const m: number[] = new Array<number>(n).fill(0);
+  m[0] = slopes[0];
+  m[n - 1] = slopes[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    const s0 = slopes[i - 1];
+    const s1 = slopes[i];
+    if (s0 * s1 <= 0) {
+      m[i] = 0;
+    } else {
+      const w1 = 2 * dx[i] + dx[i - 1];
+      const w2 = dx[i] + 2 * dx[i - 1];
+      m[i] = (w1 + w2) / (w1 / s0 + w2 / s1);
+    }
+  }
+
+  // Ensure monotonicity (clamp overshoot when slope is zero or steep)
+  for (let i = 0; i < n - 1; i++) {
+    const s = slopes[i];
+    if (Math.abs(s) < 1e-9) {
+      m[i] = 0;
+      m[i + 1] = 0;
+    } else {
+      const a = m[i] / s;
+      const b = m[i + 1] / s;
+      const h = Math.hypot(a, b);
+      if (h > 3) {
+        const t = 3 / h;
+        m[i] = t * a * s;
+        m[i + 1] = t * b * s;
+      }
+    }
+  }
+
+  let d = `M ${points[0].x.toFixed(2)} ${points[0].y.toFixed(2)}`;
+  for (let i = 0; i < n - 1; i++) {
+    const p0 = points[i];
+    const p1 = points[i + 1];
+    const h = dx[i] / 3;
+    const c1x = p0.x + h;
+    const c1y = p0.y + m[i] * h;
+    const c2x = p1.x - h;
+    const c2y = p1.y - m[i + 1] * h;
+    d += ` C ${c1x.toFixed(2)} ${c1y.toFixed(2)}, ${c2x.toFixed(2)} ${c2y.toFixed(2)}, ${p1.x.toFixed(2)} ${p1.y.toFixed(2)}`;
+  }
+  return d;
+}
+
+export function WebSmoothAreaChart(props: {
+  values: readonly number[];
+  peak: number;
+  lineColor: string;
+  mutedColor: string;
+  gridColor?: string;
+  width?: number;
+  height?: number;
+  plotTop?: number;
+  plotBottom?: number;
+  selectedIndex: number | null;
+  onSelectIndex?: (index: number | null) => void;
+}): ReactElement | null {
+  const uid = useId().replace(/[^a-zA-Z0-9]/g, "");
+  if (Platform.OS !== "web") return null;
+
+  const {
+    values,
+    peak,
+    lineColor,
+    mutedColor,
+    gridColor,
+    width = 640,
+    height = 156,
+    plotTop = 8,
+    plotBottom = 6,
+    selectedIndex,
+    onSelectIndex,
+  } = props;
+
+  const W = Math.max(120, Math.round(width));
+  const H = Math.max(60, Math.round(height));
+  const padL = 4;
+  const padR = 4;
+  const plotW = Math.max(1, W - padL - padR);
+  const plotH = Math.max(1, H - plotTop - plotBottom);
+  const baselineY = plotTop + plotH;
+  const n = values.length;
+  const safePeak = peak > 0 ? peak : 1;
+
+  // Align point x positions with the center of each equal-width X-axis slot (matches flex:1 labels below).
+  const xOf = (idx: number) =>
+    n <= 1 ? padL + plotW / 2 : padL + ((idx + 0.5) / n) * plotW;
+  const yOf = (val: number) => {
+    const ratio = Math.max(0, Math.min(1, (Number.isFinite(val) ? val : 0) / safePeak));
+    return baselineY - ratio * plotH;
+  };
+
+  const coords: ChartPointXY[] = values.map((v, idx) => ({ x: xOf(idx), y: yOf(v) }));
+  const linePath = monotoneCubicSpline(coords);
+  const areaPath =
+    coords.length >= 2
+      ? `${linePath} L ${coords[coords.length - 1].x.toFixed(2)} ${baselineY.toFixed(2)} L ${coords[0].x.toFixed(2)} ${baselineY.toFixed(2)} Z`
+      : "";
+
+  const activeIdx =
+    selectedIndex != null && selectedIndex >= 0 && selectedIndex < n ? selectedIndex : null;
+  const activePt = activeIdx != null ? coords[activeIdx] : null;
+  const gradId = `agy-area-grad-${uid}`;
+  const strokeGrid = gridColor ?? mutedColor;
+
+  const pickIndexFromEvent = (e: PointerLikeEvent) => {
+    if (!onSelectIndex || n === 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (!rect.width) return;
+    const relX = ((e.clientX - rect.left) / rect.width) * W;
+    const clamped = Math.max(padL, Math.min(padL + plotW, relX));
+    const idx = Math.floor(((clamped - padL) / plotW) * n);
+    onSelectIndex(Math.max(0, Math.min(n - 1, idx)));
+  };
+
+  return el(
+    "svg",
+    {
+      viewBox: `0 0 ${W} ${H}`,
+      style: {
+        width: "100%",
+        height: `${H}px`,
+        display: "block",
+        overflow: "visible",
+        cursor: "crosshair",
+      },
+      onMouseMove: pickIndexFromEvent,
+      onClick: pickIndexFromEvent,
+      onMouseLeave: () => onSelectIndex?.(null),
+    },
+    el(
+      "defs",
+      {},
+      el(
+        "linearGradient",
+        { id: gradId, x1: "0", y1: "0", x2: "0", y2: "1" },
+        el("stop", { offset: "0%", stopColor: lineColor, stopOpacity: "0.26" }),
+        el("stop", { offset: "75%", stopColor: lineColor, stopOpacity: "0.06" }),
+        el("stop", { offset: "100%", stopColor: lineColor, stopOpacity: "0.00" }),
+      ),
+    ),
+    el("line", {
+      x1: padL,
+      y1: plotTop,
+      x2: W - padR,
+      y2: plotTop,
+      stroke: strokeGrid,
+      strokeOpacity: "0.14",
+      strokeWidth: "1",
+    }),
+    el("line", {
+      x1: padL,
+      y1: plotTop + plotH / 2,
+      x2: W - padR,
+      y2: plotTop + plotH / 2,
+      stroke: strokeGrid,
+      strokeOpacity: "0.14",
+      strokeWidth: "1",
+    }),
+    el("line", {
+      x1: padL,
+      y1: baselineY,
+      x2: W - padR,
+      y2: baselineY,
+      stroke: strokeGrid,
+      strokeOpacity: "0.26",
+      strokeWidth: "1",
+    }),
+    areaPath ? el("path", { d: areaPath, fill: `url(#${gradId})` }) : null,
+    linePath
+      ? el("path", {
+          d: linePath,
+          fill: "none",
+          stroke: lineColor,
+          strokeWidth: "2.2",
+          strokeLinecap: "round",
+          strokeLinejoin: "round",
+        })
+      : null,
+    activePt
+      ? el(
+          "g",
+          {},
+          el("line", {
+            x1: activePt.x,
+            y1: plotTop - 2,
+            x2: activePt.x,
+            y2: baselineY,
+            stroke: mutedColor,
+            strokeOpacity: "0.55",
+            strokeWidth: "1",
+            strokeDasharray: "3 3",
+          }),
+          el("circle", {
+            cx: activePt.x,
+            cy: activePt.y,
+            r: "7",
+            fill: lineColor,
+            fillOpacity: "0.24",
+          }),
+          el("circle", {
+            cx: activePt.x,
+            cy: activePt.y,
+            r: "3.4",
+            fill: lineColor,
+          }),
+        )
+      : null,
+  );
+}

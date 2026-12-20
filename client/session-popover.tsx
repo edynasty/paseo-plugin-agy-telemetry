@@ -1,10 +1,14 @@
-import type { PluginButtonContentProps, PluginClientContext } from "@getpaseo/plugin/client";
-import { ScrollView } from "@getpaseo/plugin/client/ui";
+import {
+  useComposer,
+  type PluginButtonContentProps,
+  type PluginClientContext,
+  type PluginComposerItemProps,
+} from "@getpaseo/plugin/client";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
-import { ACCOUNTS_SCREEN_CONVERSATION_PARAM } from "../shared/console/contracts";
-import type { ContextBreakdown } from "../shared/contracts";
-import { classifyCacheStatus, formatDurationCompact } from "./console/bottom/speedLogic";
+import { ACCOUNTS_SCREEN_CONVERSATION_PARAM, AGENT_ID_METADATA_KEY } from "../shared/console/contracts";
+import type { ContextBreakdown, SessionTelemetrySnapshot } from "../shared/contracts";
 import {
   formatCount,
   formatCurrency,
@@ -12,11 +16,16 @@ import {
   formatEffortLabel,
   formatPercent,
   formatSpeed,
+  formatSpeedTriggerLabel,
+  formatSpeedTriggerTitle,
   formatTokens,
   type CurrencyCode,
   type TokenUnit,
 } from "../shared/format";
 import { ThroughputCacheChart } from "./charts";
+import { BottomPopover } from "./console/bottom/BottomPopover";
+import { closePopover } from "./console/bottom/popoverState";
+import { classifyCacheStatus, formatDurationCompact } from "./console/bottom/speedLogic";
 import { telemetryStore } from "./store";
 import { effortToneColor, MONO_FONT, TABULAR_NUMS, withAlpha } from "./theme";
 
@@ -113,133 +122,135 @@ function ContextBreakdownSection({
   );
 }
 
-export function createSessionStatsPopover(client: PluginClientContext) {
-  return function SessionStatsPopover(props: PluginButtonContentProps) {
-    const { theme, layout, close } = props;
-    const { colors } = theme;
-    useSyncExternalStore(telemetryStore.subscribe, telemetryStore.snapshot);
-    const agentId =
-      props.context === "agent"
-        ? props.agentId
-        : telemetryStore.getWorkspaceActiveAgent(props.workspaceId);
-    const snap = agentId ? telemetryStore.getSession(agentId) : null;
-    const settings = telemetryStore.getSettings();
-    const currency: CurrencyCode = settings.currency;
-    const tokenUnit: TokenUnit = settings.tokenUnit;
+function SessionStatsBody({
+  client,
+  snap,
+  theme,
+  close,
+  showHeader = true,
+}: {
+  client: PluginClientContext;
+  snap: SessionTelemetrySnapshot | null;
+  theme: PluginButtonContentProps["theme"];
+  close(): void;
+  showHeader?: boolean;
+}) {
+  const { colors } = theme;
+  const settings = telemetryStore.getSettings();
+  const currency: CurrencyCode = settings.currency;
+  const tokenUnit: TokenUnit = settings.tokenUnit;
 
-    const [selectedPointIdx, setSelectedPointIdx] = useState<number | null>(null);
-    const [showMore, setShowMore] = useState(false);
-    const [now, setNow] = useState(Date.now);
+  const [selectedPointIdx, setSelectedPointIdx] = useState<number | null>(null);
+  const [showMore, setShowMore] = useState(false);
+  const [now, setNow] = useState(Date.now);
 
-    useEffect(() => {
-      setNow(Date.now());
-      const timer = setInterval(() => setNow(Date.now()), 10_000);
-      return () => clearInterval(timer);
-    }, []);
+  useEffect(() => {
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 10_000);
+    return () => clearInterval(timer);
+  }, []);
 
-    const cardWidth = layout.compact ? undefined : 324;
-
-    if (!snap) {
-      return (
-        <View style={{ width: cardWidth, padding: 14, gap: 8 }}>
-          <Text style={{ fontSize: 14, fontWeight: "700", color: colors.foreground }}>会话统计</Text>
-          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
-            正在等待该会话产生模型请求或数据库记录…
-          </Text>
-          <Pressable
-            onPress={() => {
-              close();
-              client.openScreen({ screenId: "dashboard", params: { tab: "telemetry" } });
-            }}
-            style={{
-              alignSelf: "flex-start",
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: 6,
-              backgroundColor: withAlpha(colors.accent, 0.14),
-            }}
-          >
-            <Text style={{ fontSize: 12, fontWeight: "600", color: colors.accent }}>打开完整统计看板 ↗</Text>
-          </Pressable>
-        </View>
-      );
-    }
-
-    const series = snap.recentSeries;
-    const activePoint =
-      selectedPointIdx != null && selectedPointIdx >= 0 && selectedPointIdx < series.length
-        ? series[selectedPointIdx]
-        : series[series.length - 1] ?? null;
-
-    const chartAvgSpeed = (() => {
-      const valid = series.map((p) => p.tps).filter((v): v is number => v != null && v > 0);
-      if (!valid.length) return snap.avgTps;
-      return Number((valid.reduce((s, v) => s + v, 0) / valid.length).toFixed(1));
-    })();
-
-    const pctPart = (val: number) =>
-      snap.totalTokens > 0 ? ` (${((val / snap.totalTokens) * 100).toFixed(1)}%)` : "";
-
-    const isMismatch = snap.routingKind === "mismatch";
-    const isFull = snap.telemetryTier === "full";
-    const displayModel = snap.latestResponseModel || snap.requestedModel;
-    const hasModel = Boolean(displayModel && displayModel !== "Unknown");
-    const isOrchestrator =
-      /orchestrator|worker-agy/i.test(snap.requestedModel) ||
-      /orchestrator|worker-agy/i.test(snap.latestResponseModel);
-    const thinkingSharePct =
-      snap.outputTokens > 0 && snap.thinkingTokens > 0
-        ? Number(((snap.thinkingTokens / snap.outputTokens) * 100).toFixed(1))
-        : null;
-    const recordedEffortCount = snap.byEffort.filter((e) => !e.unrecorded).length;
-    const hasChart =
-      series.length > 0 &&
-      series.some((p) => (p.tps != null && p.tps > 0) || p.cacheHitPct != null);
-    const hasRecordedEffort = snap.byEffort.some((e) => !e.unrecorded);
-    const showEffortRow = Boolean(snap.latestEffort || snap.requests > 0 || snap.thinkingTokens > 0 || isFull);
-    const showEffortBreakdown = snap.byEffort.length > 0 && (hasRecordedEffort || snap.thinkingTokens > 0);
-    const hasSpeed = snap.avgTps != null || snap.peakTps != null || snap.latestTps != null;
-    const hasMoreSection =
-      snap.totalTokens > 0 ||
-      snap.requests > 0 ||
-      snap.toolCount > 0 ||
-      showEffortBreakdown ||
-      snap.context != null ||
-      snap.subagents != null;
-    const hasTiming =
-      snap.modelTimeMs != null ||
-      snap.toolTimeMs != null ||
-      snap.avgTtftMs != null ||
-      isFull;
-
-    const lastPointTimestampMs = (() => {
-      for (let i = series.length - 1; i >= 0; i -= 1) {
-        const ts = series[i]?.timestampMs;
-        if (typeof ts === "number" && ts > 0) return ts;
-      }
-      return null;
-    })();
-    const cacheStatus =
-      isFull && lastPointTimestampMs !== null ? classifyCacheStatus(lastPointTimestampMs, now) : null;
-    const cacheStatusColor =
-      cacheStatus?.tone === "success"
-        ? colors.statusSuccess
-        : cacheStatus?.tone === "warning"
-          ? colors.statusWarning
-          : colors.foregroundMuted;
-    const cacheStatusLabel =
-      cacheStatus?.tier === "warm"
-        ? "热缓存"
-        : cacheStatus?.tier === "cooling"
-          ? "冷却中"
-          : "可能已过期";
-
+  if (!snap) {
     return (
-      <ScrollView
-        style={{ width: cardWidth, maxHeight: layout.compact ? 480 : 560 }}
-        contentContainerStyle={{ padding: 14, gap: 6 }}
-      >
-        {/* Header */}
+      <View style={{ gap: 8 }}>
+        {showHeader ? (
+          <Text style={{ fontSize: 14, fontWeight: "700", color: colors.foreground }}>会话统计</Text>
+        ) : null}
+        <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+          正在等待该会话产生模型请求或数据库记录…
+        </Text>
+        <Pressable
+          onPress={() => {
+            close();
+            client.openScreen({ screenId: "dashboard", params: { tab: "telemetry" } });
+          }}
+          style={{
+            alignSelf: "flex-start",
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+            borderRadius: 6,
+            backgroundColor: withAlpha(colors.accent, 0.14),
+          }}
+        >
+          <Text style={{ fontSize: 12, fontWeight: "600", color: colors.accent }}>打开完整统计看板 ↗</Text>
+        </Pressable>
+      </View>
+    );
+  }
+
+  const series = snap.recentSeries;
+  const activePoint =
+    selectedPointIdx != null && selectedPointIdx >= 0 && selectedPointIdx < series.length
+      ? series[selectedPointIdx]
+      : series[series.length - 1] ?? null;
+
+  const chartAvgSpeed = (() => {
+    const valid = series.map((p) => p.tps).filter((v): v is number => v != null && v > 0);
+    if (!valid.length) return snap.avgTps;
+    return Number((valid.reduce((s, v) => s + v, 0) / valid.length).toFixed(1));
+  })();
+
+  const pctPart = (val: number) =>
+    snap.totalTokens > 0 ? ` (${((val / snap.totalTokens) * 100).toFixed(1)}%)` : "";
+
+  const isMismatch = snap.routingKind === "mismatch";
+  const isFull = snap.telemetryTier === "full";
+  const displayModel = snap.latestResponseModel || snap.requestedModel;
+  const hasModel = Boolean(displayModel && displayModel !== "Unknown");
+  const isOrchestrator =
+    /orchestrator|worker-agy/i.test(snap.requestedModel) ||
+    /orchestrator|worker-agy/i.test(snap.latestResponseModel);
+  const thinkingSharePct =
+    snap.outputTokens > 0 && snap.thinkingTokens > 0
+      ? Number(((snap.thinkingTokens / snap.outputTokens) * 100).toFixed(1))
+      : null;
+  const recordedEffortCount = snap.byEffort.filter((e) => !e.unrecorded).length;
+  const hasChart =
+    series.length > 0 &&
+    series.some((p) => (p.tps != null && p.tps > 0) || p.cacheHitPct != null);
+  const hasRecordedEffort = snap.byEffort.some((e) => !e.unrecorded);
+  const showEffortRow = Boolean(snap.latestEffort || snap.requests > 0 || snap.thinkingTokens > 0 || isFull);
+  const showEffortBreakdown = snap.byEffort.length > 0 && (hasRecordedEffort || snap.thinkingTokens > 0);
+  const hasSpeed = snap.avgTps != null || snap.peakTps != null || snap.latestTps != null;
+  const hasMoreSection =
+    snap.totalTokens > 0 ||
+    snap.requests > 0 ||
+    snap.toolCount > 0 ||
+    showEffortBreakdown ||
+    snap.context != null ||
+    snap.subagents != null;
+  const hasTiming =
+    snap.modelTimeMs != null ||
+    snap.toolTimeMs != null ||
+    snap.avgTtftMs != null ||
+    isFull;
+
+  const lastPointTimestampMs = (() => {
+    for (let i = series.length - 1; i >= 0; i -= 1) {
+      const ts = series[i]?.timestampMs;
+      if (typeof ts === "number" && ts > 0) return ts;
+    }
+    return null;
+  })();
+  const cacheStatus =
+    isFull && lastPointTimestampMs !== null ? classifyCacheStatus(lastPointTimestampMs, now) : null;
+  const cacheStatusColor =
+    cacheStatus?.tone === "success"
+      ? colors.statusSuccess
+      : cacheStatus?.tone === "warning"
+        ? colors.statusWarning
+        : colors.foregroundMuted;
+  const cacheStatusLabel =
+    cacheStatus?.tier === "warm"
+      ? "热缓存"
+      : cacheStatus?.tier === "cooling"
+        ? "冷却中"
+        : "可能已过期";
+
+  return (
+    <View style={{ gap: 6 }}>
+      {/* Header */}
+      {showHeader ? (
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Text style={{ fontSize: 14, fontWeight: "600", color: colors.foregroundMuted }}>会话统计</Text>
@@ -302,6 +313,7 @@ export function createSessionStatsPopover(client: PluginClientContext) {
             </View>
           ) : null}
         </View>
+      ) : null}
 
         <StatRow
           label="轮次 / 步数"
@@ -873,7 +885,150 @@ export function createSessionStatsPopover(client: PluginClientContext) {
             ) : null}
           </>
         ) : null}
+      </View>
+    );
+}
+
+export function createSessionStatsPopover(client: PluginClientContext) {
+  return function SessionStatsPopover(props: PluginButtonContentProps) {
+    const { theme, layout, close } = props;
+    useSyncExternalStore(telemetryStore.subscribe, telemetryStore.snapshot);
+    const agentId =
+      props.context === "agent"
+        ? props.agentId
+        : telemetryStore.getWorkspaceActiveAgent(props.workspaceId);
+    const snap = agentId ? telemetryStore.getSession(agentId) ?? null : null;
+    const cardWidth = layout.compact ? undefined : 324;
+
+    return (
+      <ScrollView
+        style={{ width: cardWidth, maxHeight: layout.compact ? 480 : 560 }}
+        contentContainerStyle={{ padding: 14 }}
+      >
+        <SessionStatsBody client={client} snap={snap} theme={theme} close={close} showHeader />
       </ScrollView>
+    );
+  };
+}
+
+export function createSessionStatsComposerItem(client: PluginClientContext) {
+  return function SessionStatsComposerItem({ theme, layout }: PluginComposerItemProps) {
+    const { colors } = theme;
+    const composer = useComposer();
+    useSyncExternalStore(telemetryStore.subscribe, telemetryStore.snapshot);
+    const settings = telemetryStore.getSettings();
+
+    if (composer.context !== "agent" || !settings.showSpeedPill || settings.speedPillPlacement !== "composer") {
+      return null;
+    }
+
+    const rawMetaId = composer.agent.metadata[AGENT_ID_METADATA_KEY];
+    const metaAgentId = typeof rawMetaId === "string" && rawMetaId.length > 0 ? rawMetaId : null;
+    const snap =
+      (metaAgentId ? telemetryStore.getSession(metaAgentId) : null) ??
+      telemetryStore.resolveComposerSession(composer, (id) => client.composers({ agentId: id }));
+
+    if (!snap) return null;
+
+    const label = formatSpeedTriggerLabel({ ...snap, tokenUnit: settings.tokenUnit }, "composer");
+    if (!label) return null;
+
+    const title = formatSpeedTriggerTitle({ ...snap, tokenUnit: settings.tokenUnit });
+    const popoverKey = `telemetry-speed:${snap.agentId}`;
+
+    return (
+      <BottomPopover
+        popoverKey={popoverKey}
+        theme={theme}
+        layout={layout}
+        preferredWidth={348}
+        title={snap.providerLabel && snap.providerLabel !== "AGY" ? `会话统计 · ${snap.providerLabel}` : "会话统计"}
+        icon={<Icon name="Activity" size={16} color={colors.accent} />}
+        accessibilityLabel={title}
+        closeLabel="关闭"
+        trigger={() => (
+          <>
+            <Icon name="Activity" size={14} color={colors.accent} />
+            <Text
+              numberOfLines={1}
+              style={{
+                fontSize: 12,
+                fontWeight: "500",
+                color: colors.foreground,
+                ...TABULAR_NUMS,
+              }}
+            >
+              {label}
+            </Text>
+          </>
+        )}
+        header={
+          snap.supportsDashboard ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "flex-end",
+                gap: 6,
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+                borderBottomWidth: 1,
+                borderBottomColor: colors.border,
+              }}
+            >
+              {snap.conversationId ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    closePopover(popoverKey);
+                    client.openScreen({
+                      screenId: "dashboard",
+                      params: {
+                        tab: "accounts",
+                        [ACCOUNTS_SCREEN_CONVERSATION_PARAM]: snap.conversationId,
+                      },
+                    });
+                  }}
+                  style={{
+                    paddingHorizontal: 9,
+                    paddingVertical: 4,
+                    borderRadius: 6,
+                    backgroundColor: withAlpha(colors.foregroundMuted, 0.14),
+                  }}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foreground }}>会话账单</Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  closePopover(popoverKey);
+                  client.openScreen({
+                    screenId: "dashboard",
+                    params: { tab: "telemetry", conversationId: snap.conversationId },
+                  });
+                }}
+                style={{
+                  paddingHorizontal: 9,
+                  paddingVertical: 4,
+                  borderRadius: 6,
+                  backgroundColor: withAlpha(colors.accent, 0.14),
+                }}
+              >
+                <Text style={{ fontSize: 11, fontWeight: "600", color: colors.accent }}>深度统计 ↗</Text>
+              </Pressable>
+            </View>
+          ) : null
+        }
+      >
+        <SessionStatsBody
+          client={client}
+          snap={snap}
+          theme={theme}
+          close={() => closePopover(popoverKey)}
+          showHeader={false}
+        />
+      </BottomPopover>
     );
   };
 }

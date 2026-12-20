@@ -451,7 +451,7 @@ export function UnifiedSettingsContent({
           <ConsoleSettingsRow
             visual={visual}
             label="会话统计入口位置"
-            hint="放在输入框上方胶囊最右侧（超精简如 271/s）或工作区顶部标题栏。"
+            hint="默认放在输入框底部工具栏（如 179/s · 异族），也可切回工作区顶部标题栏。"
             disabled={telemetryDisabled || !vals.showSpeedPill}
           >
             <ConsoleSelect
@@ -461,7 +461,7 @@ export function UnifiedSettingsContent({
               disabled={telemetryDisabled || !vals.showSpeedPill}
               value={vals.speedPillPlacement}
               options={[
-                { value: "composer", label: "输入框胶囊最右侧" },
+                { value: "composer", label: "输入框底部工具栏（默认）" },
                 { value: "header", label: "工作区顶部标题栏" },
               ]}
               onValueChange={(speedPillPlacement) => void saveTelemetryPatch({ speedPillPlacement })}

@@ -1,7 +1,7 @@
 import { useRpc, useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { copyText, Icon, Loading, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View } from "react-native";
 import {
   TIME_RANGE_KEYS,
   dashboardSummaryRpc,
@@ -27,12 +27,503 @@ import {
   type CurrencyCode,
   type TokenUnit,
 } from "../shared/format";
-import { DonutChart, MiniSparkline, ModelHealthTimeline, ProjectHeatStrip, UsageHeatmap } from "./charts";
+import { DonutChart, ModelHealthTimeline, ProjectHeatStrip, UsageHeatmap } from "./charts";
 import type { ConsoleVisualTheme } from "./console/consoleThemes";
 import { font, mono, radius, space, tabular, tint } from "./console/theme";
 import { Button, Callout, ConsoleCard, ConsoleSectionHeader, Muted } from "./console/ui";
 import { telemetryStore } from "./store";
 import { effortToneColor, withAlpha } from "./theme";
+import { WebSmoothAreaChart } from "./web";
+
+type TelemetryChartMetric = "cost" | "requests" | "tokens" | "cache";
+
+function formatTelemetryBucketTick(startMs: number, spanMs: number): string {
+  const d = new Date(startMs);
+  if (spanMs <= 48 * 3_600_000) {
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  }
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+function formatTelemetryBucketRange(startMs: number, endMs: number, spanMs: number): string {
+  const s = new Date(startMs);
+  const e = new Date(endMs);
+  if (spanMs <= 48 * 3_600_000) {
+    return `${s.getMonth() + 1}/${s.getDate()} ${String(s.getHours()).padStart(2, "0")}:${String(s.getMinutes()).padStart(2, "0")}–${String(e.getHours()).padStart(2, "0")}:${String(e.getMinutes()).padStart(2, "0")}`;
+  }
+  return `${s.getMonth() + 1}/${s.getDate()} – ${e.getMonth() + 1}/${e.getDate()}`;
+}
+
+function niceTelemetryPeak(maxVal: number, isRate: boolean): number {
+  if (isRate) return 100;
+  if (maxVal <= 0) return 1;
+  const exp = Math.floor(Math.log10(maxVal));
+  const base = Math.pow(10, exp);
+  const ratio = maxVal / base;
+  const nice = ratio <= 1 ? 1 : ratio <= 2 ? 2 : ratio <= 5 ? 5 : 10;
+  return nice * base;
+}
+
+function TelemetryCcSwitchCard(props: {
+  visual: ConsoleVisualTheme;
+  summary: DashboardSummaryResponse;
+  currency: CurrencyCode;
+  tokenUnit: TokenUnit;
+  compact: boolean;
+  onJumpErrors: () => void;
+}) {
+  const { visual, summary, currency, tokenUnit, compact, onJumpErrors } = props;
+  const { colors } = visual;
+  const { kpis, sparklines, healthTimeline } = summary;
+  const [metric, setMetric] = useState<TelemetryChartMetric>("tokens");
+  const [expanded, setExpanded] = useState(true);
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [plotWidth, setPlotWidth] = useState(0);
+
+  const buckets = healthTimeline;
+  const n = Math.max(
+    sparklines.tokens.length,
+    sparklines.requests.length,
+    sparklines.cost.length,
+    buckets.length,
+  );
+  const spanMs =
+    buckets.length >= 2
+      ? Math.max(1, buckets[buckets.length - 1].endMs - buckets[0].startMs)
+      : Math.max(1, summary.meta.rangeEndMs - summary.meta.rangeStartMs);
+
+  const cacheSeries = useMemo(
+    () =>
+      sparklines.cacheHitPct && sparklines.cacheHitPct.length === n
+        ? sparklines.cacheHitPct
+        : new Array<number>(n).fill(kpis.cacheHitPct ?? 0),
+    [sparklines.cacheHitPct, n, kpis.cacheHitPct],
+  );
+
+  const rawValues = useMemo(() => {
+    if (metric === "cost") return sparklines.cost;
+    if (metric === "requests") return sparklines.requests;
+    if (metric === "cache") return cacheSeries;
+    return sparklines.tokens;
+  }, [metric, sparklines, cacheSeries]);
+
+  const peak = useMemo(() => {
+    const maxVal = Math.max(0, ...rawValues);
+    return niceTelemetryPeak(maxVal, metric === "cache");
+  }, [rawValues, metric]);
+
+  const formatMetricVal = useCallback(
+    (m: TelemetryChartMetric, val: number) => {
+      if (m === "cost") return formatCurrency(val, currency);
+      if (m === "requests") return formatCount(Math.round(val));
+      if (m === "cache") return `${val.toFixed(1)}%`;
+      return formatTokens(Math.round(val), tokenUnit);
+    },
+    [currency, tokenUnit],
+  );
+
+  const metricMeta: Record<TelemetryChartMetric, { label: string; color: string }> = {
+    cost: { label: "API 参考费用", color: visual.seriesPalette[3] ?? colors.accent },
+    requests: { label: "请求次数", color: visual.seriesPalette[0] ?? colors.accent },
+    tokens: { label: "累计 Token", color: colors.accent },
+    cache: { label: "缓存命中率", color: colors.statusSuccess },
+  };
+
+  const activeColor = metricMeta[metric].color;
+  const axisTicks = [peak, peak / 2, 0].map((v) =>
+    metric === "cost"
+      ? formatCurrency(v, currency)
+      : metric === "requests"
+        ? formatCount(Math.round(v))
+        : metric === "cache"
+          ? `${Math.round(v)}%`
+          : formatTokens(Math.round(v), tokenUnit),
+  );
+  const topLabel = axisTicks[0] ?? "";
+  const axisWidth = Math.max(34, topLabel.length * 7.2);
+  const chartHeight = 160;
+  const plotTop = 8;
+  const plotHeight = chartHeight - plotTop - 4;
+  const activeIdx =
+    hoveredIdx != null && hoveredIdx >= 0 && hoveredIdx < rawValues.length ? hoveredIdx : null;
+  const lastActiveIdx = useMemo(() => {
+    for (let i = rawValues.length - 1; i >= 0; i--) {
+      if ((rawValues[i] ?? 0) > 0) return i;
+    }
+    return Math.max(0, rawValues.length - 1);
+  }, [rawValues]);
+  const readoutIdx = activeIdx ?? lastActiveIdx;
+  const readoutBucket = buckets[readoutIdx];
+  const tickStep = Math.max(1, Math.ceil(n / (compact ? 5 : 8)));
+
+  const kpiCells: Array<{
+    key: TelemetryChartMetric;
+    label: string;
+    value: string;
+    sub: string;
+    badge?: { text: string; tone: "danger" | "success"; onPress?: () => void };
+  }> = [
+    {
+      key: "cost",
+      label: "API 参考费用",
+      value: formatCurrency(kpis.costUsd, currency),
+      sub: `均价 ${formatCurrency(kpis.avgCostUsd, currency)}/次${
+        kpis.cacheSavingsUsd > 0 ? ` · 省 ${formatCurrency(kpis.cacheSavingsUsd, currency)}` : ""
+      }`,
+    },
+    {
+      key: "requests",
+      label: "总请求数",
+      value: formatCount(kpis.requests),
+      sub: `成功 ${formatCount(kpis.successCount)}${kpis.retryCount > 0 ? ` · 重试 ${kpis.retryCount}` : ""}`,
+      badge:
+        kpis.errorCount > 0
+          ? { text: `错误 ${formatCount(kpis.errorCount)}`, tone: "danger", onPress: onJumpErrors }
+          : undefined,
+    },
+    {
+      key: "tokens",
+      label: "累计 Token",
+      value: formatTokens(kpis.totalTokens, tokenUnit),
+      sub: `入 ${formatTokens(kpis.inputTokens, tokenUnit)} · 缓 ${formatTokens(kpis.cacheReadTokens, tokenUnit)} · 出 ${formatTokens(kpis.outputTokens, tokenUnit)}`,
+    },
+    {
+      key: "cache",
+      label: "缓存命中率",
+      value: formatPercent(kpis.cacheHitPct),
+      sub: `均速 ${formatSpeed(kpis.avgTps)} · TTFT ${formatDurationZh(kpis.avgTtftMs)}`,
+    },
+  ];
+
+  const colWidth = n > 0 && plotWidth > 0 ? plotWidth / n : 0;
+  const tooltipWidth = Math.min(200, plotWidth);
+  const tooltipCenter = activeIdx != null ? (activeIdx + 0.5) * colWidth : 0;
+  const rightPos = tooltipCenter + Math.max(12, colWidth / 2 + 6);
+  const leftPos = tooltipCenter - Math.max(12, colWidth / 2 + 6) - tooltipWidth;
+  const tooltipLeft =
+    tooltipCenter < plotWidth / 2
+      ? rightPos + tooltipWidth <= plotWidth
+        ? rightPos
+        : Math.max(0, leftPos)
+      : leftPos >= 0
+        ? leftPos
+        : Math.min(plotWidth - tooltipWidth, rightPos);
+
+  return (
+    <ConsoleCard visual={visual} style={{ marginBottom: expanded ? 0 : space.sm }}>
+      {/* Top 4-column CC Switch KPI strip */}
+      <View
+        accessibilityRole="tablist"
+        style={{
+          flexDirection: "row",
+          flexWrap: compact ? "wrap" : "nowrap",
+        }}
+      >
+        {kpiCells.map((cell, idx) => {
+          const active = cell.key === metric;
+          const cellColor = metricMeta[cell.key].color;
+          const showRightBorder = compact ? idx % 2 === 0 : idx < kpiCells.length - 1;
+          return (
+            <Pressable
+              key={cell.key}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: active }}
+              onPress={() => {
+                setMetric(cell.key);
+                if (!expanded) setExpanded(true);
+              }}
+              style={(state) => ({
+                flex: compact ? undefined : 1,
+                width: compact ? "50%" : undefined,
+                minWidth: 0,
+                paddingHorizontal: compact ? space.md : space.lg,
+                paddingTop: space.md + 2,
+                paddingBottom: space.md + 2,
+                gap: 4,
+                backgroundColor: active
+                  ? tint(cellColor, visual.isDark ? 0.05 : 0.03)
+                  : (state as { hovered?: boolean }).hovered
+                    ? tint(colors.foreground, 0.03)
+                    : "transparent",
+                borderRightWidth: showRightBorder ? 1 : 0,
+                borderRightColor: tint(colors.foreground, 0.06),
+                borderBottomWidth: compact && idx < 2 ? 1 : 0,
+                borderBottomColor: tint(colors.foreground, 0.06),
+              })}
+            >
+              <Text
+                numberOfLines={1}
+                style={{
+                  ...font.caption,
+                  color: active ? colors.foreground : colors.foregroundMuted,
+                  fontWeight: active ? "600" : "500",
+                }}
+              >
+                {cell.label}
+              </Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs + 2, flexWrap: "wrap" }}>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: compact ? 20 : 24,
+                    lineHeight: compact ? 24 : 28,
+                    fontWeight: "700",
+                    color: colors.foreground,
+                    ...tabular,
+                  }}
+                >
+                  {cell.value}
+                </Text>
+                {cell.badge ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={(event) => {
+                      event.stopPropagation?.();
+                      cell.badge?.onPress?.();
+                    }}
+                    style={(state) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 2,
+                      paddingHorizontal: 6,
+                      paddingVertical: 2,
+                      borderRadius: 5,
+                      backgroundColor: (state as { hovered?: boolean }).hovered
+                        ? withAlpha(colors.statusDanger, 0.22)
+                        : withAlpha(colors.statusDanger, 0.14),
+                    })}
+                  >
+                    <Text style={{ fontSize: 11, fontWeight: "700", color: colors.statusDanger, ...tabular }}>
+                      {cell.badge.text}
+                    </Text>
+                    <Icon name="ArrowUpRight" size={11} color={colors.statusDanger} />
+                  </Pressable>
+                ) : null}
+              </View>
+              <Text numberOfLines={1} style={{ fontSize: 11, lineHeight: 15, color: colors.foregroundMuted, ...tabular }}>
+                {cell.sub}
+              </Text>
+              {active ? (
+                <View
+                  pointerEvents="none"
+                  style={{
+                    position: "absolute",
+                    left: compact ? space.md : space.lg,
+                    right: compact ? space.md : space.lg,
+                    bottom: 0,
+                    height: 2.5,
+                    borderRadius: 2,
+                    backgroundColor: cellColor,
+                  }}
+                />
+              ) : null}
+            </Pressable>
+          );
+        })}
+      </View>
+
+      {/* Collapse / expand divider with centered chevron */}
+      <View
+        style={{
+          height: 1,
+          backgroundColor: tint(colors.foreground, 0.08),
+          alignItems: "center",
+          justifyContent: "center",
+          zIndex: 5,
+        }}
+      >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={expanded ? "收起趋势曲线" : "展开趋势曲线"}
+          onPress={() => setExpanded((v) => !v)}
+          style={(state) => ({
+            width: 24,
+            height: 24,
+            borderRadius: 12,
+            alignItems: "center",
+            justifyContent: "center",
+            borderWidth: 1,
+            borderColor: (state as { hovered?: boolean }).hovered ? activeColor : visual.borderStrong,
+            backgroundColor: colors.surface2,
+          })}
+        >
+          <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={13} color={colors.foregroundMuted} />
+        </Pressable>
+      </View>
+
+      {/* Collapsible smooth area curve */}
+      {expanded ? (
+        <View style={{ paddingHorizontal: space.lg, paddingTop: space.md, paddingBottom: space.lg, gap: space.sm }}>
+          <View
+            style={{
+              flexDirection: compact ? "column" : "row",
+              alignItems: compact ? "flex-start" : "baseline",
+              justifyContent: "space-between",
+              gap: compact ? 2 : space.md,
+            }}
+          >
+            <Text style={{ ...font.small, fontWeight: "600", color: colors.foregroundMuted }}>
+              {`${metricMeta[metric].label} · ${spanMs <= 48 * 3_600_000 ? "按小时趋势" : "趋势曲线"}`}
+            </Text>
+            {readoutBucket ? (
+              <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted, ...tabular }}>
+                {`${formatTelemetryBucketRange(readoutBucket.startMs, readoutBucket.endMs, spanMs)}   `}
+                <Text style={{ color: colors.foreground, fontWeight: "600" }}>
+                  {formatMetricVal(metric, rawValues[readoutIdx] ?? 0)}
+                </Text>
+              </Text>
+            ) : null}
+          </View>
+
+          <View style={{ flexDirection: "row", gap: space.sm }}>
+            <View style={{ width: axisWidth, height: chartHeight }}>
+              {axisTicks.map((label, i) => (
+                <Text
+                  key={i}
+                  style={{
+                    ...font.caption,
+                    ...tabular,
+                    color: colors.foregroundMuted,
+                    position: "absolute",
+                    right: 0,
+                    top: plotTop + (i * plotHeight) / 2 - 8,
+                    lineHeight: 16,
+                  }}
+                >
+                  {label}
+                </Text>
+              ))}
+            </View>
+            <View style={{ flex: 1 }} onLayout={(e) => setPlotWidth(e.nativeEvent.layout.width)}>
+              <View style={{ height: chartHeight }}>
+                {Platform.OS === "web" ? (
+                  <WebSmoothAreaChart
+                    values={rawValues}
+                    peak={peak}
+                    lineColor={activeColor}
+                    mutedColor={colors.foregroundMuted}
+                    gridColor={colors.foreground}
+                    width={plotWidth > 0 ? plotWidth : 640}
+                    height={chartHeight}
+                    plotTop={plotTop}
+                    plotBottom={4}
+                    selectedIndex={activeIdx}
+                    onSelectIndex={setHoveredIdx}
+                  />
+                ) : (
+                  <View style={{ flex: 1, flexDirection: "row", alignItems: "flex-end", gap: 2, paddingTop: plotTop, paddingBottom: 4 }}>
+                    {rawValues.map((v, i) => {
+                      const barH = peak > 0 && v > 0 ? Math.max(3, Math.min(1, v / peak) * plotHeight) : 0;
+                      const isSel = i === activeIdx;
+                      return (
+                        <Pressable
+                          key={i}
+                          onPress={() => setHoveredIdx((curr) => (curr === i ? null : i))}
+                          style={{ flex: 1, height: "100%", justifyContent: "flex-end", alignItems: "center" }}
+                        >
+                          {barH > 0 ? (
+                            <View
+                              style={{
+                                width: "70%",
+                                height: barH,
+                                borderTopLeftRadius: 2,
+                                borderTopRightRadius: 2,
+                                backgroundColor: isSel ? activeColor : tint(activeColor, 0.45),
+                              }}
+                            />
+                          ) : null}
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                )}
+              </View>
+
+              {/* X-axis ticks */}
+              <View style={{ flexDirection: "row", marginTop: space.xs, height: 16 }}>
+                {buckets.map((b, i) => (
+                  <View key={b.startMs} style={{ flex: 1, alignItems: "center" }}>
+                    {i % tickStep === 0 || i === buckets.length - 1 ? (
+                      <View pointerEvents="none" style={{ position: "absolute", width: 56, alignItems: "center" }}>
+                        <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
+                          {formatTelemetryBucketTick(b.startMs, spanMs)}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                ))}
+              </View>
+
+              {/* Hover tooltip */}
+              {activeIdx != null && buckets[activeIdx] && colWidth > 0 ? (
+                <View
+                  pointerEvents="none"
+                  style={{
+                    position: "absolute",
+                    zIndex: 10,
+                    top: 0,
+                    left: tooltipLeft,
+                    width: tooltipWidth,
+                    padding: space.sm + 2,
+                    gap: 3,
+                    borderRadius: radius.md,
+                    borderWidth: 1,
+                    borderColor: visual.borderStrong,
+                    backgroundColor: colors.surface2,
+                    shadowColor: "#000000",
+                    shadowOpacity: visual.isDark ? 0.35 : 0.08,
+                    shadowRadius: 10,
+                    shadowOffset: { width: 0, height: 4 },
+                    elevation: 4,
+                  }}
+                >
+                  <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, marginBottom: 2 }}>
+                    {formatTelemetryBucketRange(buckets[activeIdx].startMs, buckets[activeIdx].endMs, spanMs)}
+                  </Text>
+                  {(["cost", "requests", "tokens", "cache"] as const).map((m) => {
+                    const v =
+                      m === "cost"
+                        ? sparklines.cost[activeIdx] ?? 0
+                        : m === "requests"
+                          ? sparklines.requests[activeIdx] ?? 0
+                          : m === "cache"
+                            ? cacheSeries[activeIdx] ?? 0
+                            : sparklines.tokens[activeIdx] ?? 0;
+                    return (
+                      <View key={m} style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            ...font.caption,
+                            color: m === metric ? colors.foreground : colors.foregroundMuted,
+                            flex: 1,
+                          }}
+                        >
+                          {metricMeta[m].label}
+                        </Text>
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            ...font.caption,
+                            ...tabular,
+                            color: colors.foreground,
+                            fontWeight: m === metric ? "600" : "400",
+                          }}
+                        >
+                          {formatMetricVal(m, v)}
+                        </Text>
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : null}
+            </View>
+          </View>
+        </View>
+      ) : null}
+    </ConsoleCard>
+  );
+}
 
 const RANGE_LABELS: Record<TimeRangeKey, string> = {
   "24h": "24小时",
@@ -242,7 +733,7 @@ export function TelemetryPanel({
     }
   }, [settingsState]);
 
-  const [range, setRange] = useState<TimeRangeKey>("30d");
+  const [range, setRange] = useState<TimeRangeKey>("all");
   const [source, setSource] = useState<SourceFilter>("all");
   const [modelViewMode, setModelViewMode] = useState<"response" | "grouped">("response");
   const [modelFilter, setModelFilter] = useState<string | null>(null);
@@ -602,137 +1093,18 @@ export function TelemetryPanel({
       {/* =========================== TELEMETRY MODE =========================== */}
       {mode === "telemetry" && summary && kpis ? (
         <View style={{ gap: space.lg }}>
-          {/* 3-Column Metric Summary Strip */}
-          <View style={{ flexDirection: compact ? "column" : "row", gap: space.md }}>
-            {/* KPI 1: Requests & Speed */}
-            <ConsoleCard visual={visual} style={{ flex: 1, padding: space.md + 2, gap: space.sm }}>
-              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: space.xs }}>
-                <Text style={{ ...font.caption, fontWeight: "600", color: colors.foregroundMuted }}>请求次数</Text>
-                <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted, ...tabular }}>
-                  成功 {formatCount(kpis.successCount)}
-                  {kpis.retryCount > 0 ? ` · 重试 ${kpis.retryCount}` : ""}
-                </Text>
-              </View>
-              <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.sm }}>
-                <Text style={{ fontSize: 26, lineHeight: 30, fontWeight: "700", color: colors.foreground, ...tabular }}>
-                  {formatCount(kpis.requests)}
-                </Text>
-                {kpis.errorCount > 0 ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => {
-                      onLogsErrorsOnlyChange(true);
-                      onSwitchToLogs({ errorsOnly: true });
-                    }}
-                    style={(state) => ({
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 3,
-                      paddingHorizontal: 6,
-                      paddingVertical: 2,
-                      borderRadius: 5,
-                      backgroundColor: (state as { hovered?: boolean }).hovered
-                        ? withAlpha(colors.statusDanger, 0.22)
-                        : withAlpha(colors.statusDanger, 0.14),
-                    })}
-                  >
-                    <Text style={{ fontSize: 11, fontWeight: "700", color: colors.statusDanger, ...tabular }}>
-                      错误 {formatCount(kpis.errorCount)}
-                    </Text>
-                    <Icon name="ArrowUpRight" size={11} color={colors.statusDanger} />
-                  </Pressable>
-                ) : null}
-              </View>
-              <MiniSparkline
-                values={summary.sparklines.requests}
-                color={visual.seriesPalette[0] ?? colors.accent}
-                muted={colors.foregroundMuted}
-              />
-              <View
-                style={{
-                  borderTopWidth: 1,
-                  borderTopColor: tint(colors.foreground, 0.06),
-                  paddingTop: space.xs + 2,
-                }}
-              >
-                <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted, ...tabular }}>
-                  均速 {formatSpeed(kpis.avgTps)} · 峰值 {formatSpeed(kpis.peakTps)} · TTFT {formatDurationZh(kpis.avgTtftMs)}
-                </Text>
-              </View>
-            </ConsoleCard>
-
-            {/* KPI 2: Tokens & Cache */}
-            <ConsoleCard visual={visual} style={{ flex: 1, padding: space.md + 2, gap: space.sm }}>
-              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: space.xs }}>
-                <Text style={{ ...font.caption, fontWeight: "600", color: colors.foregroundMuted }}>累计 Token</Text>
-                <View
-                  style={{
-                    paddingHorizontal: 6,
-                    paddingVertical: 1.5,
-                    borderRadius: 5,
-                    backgroundColor: withAlpha(colors.statusSuccess, 0.14),
-                  }}
-                >
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: colors.statusSuccess, ...tabular }}>
-                    缓存命中 {formatPercent(kpis.cacheHitPct)}
-                  </Text>
-                </View>
-              </View>
-              <Text style={{ fontSize: 26, lineHeight: 30, fontWeight: "700", color: colors.foreground, ...tabular }}>
-                {formatTokens(kpis.totalTokens, tokenUnit)}
-              </Text>
-              <MiniSparkline
-                values={summary.sparklines.tokens}
-                color={colors.statusSuccess}
-                muted={colors.foregroundMuted}
-              />
-              <View
-                style={{
-                  borderTopWidth: 1,
-                  borderTopColor: tint(colors.foreground, 0.06),
-                  paddingTop: space.xs + 2,
-                }}
-              >
-                <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted, ...tabular }}>
-                  入 {formatTokens(kpis.inputTokens, tokenUnit)} · 缓 {formatTokens(kpis.cacheReadTokens, tokenUnit)} · 出{" "}
-                  {formatTokens(kpis.outputTokens, tokenUnit)}
-                </Text>
-              </View>
-            </ConsoleCard>
-
-            {/* KPI 3: Cost & Savings */}
-            <ConsoleCard visual={visual} style={{ flex: 1, padding: space.md + 2, gap: space.sm }}>
-              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: space.xs }}>
-                <Text style={{ ...font.caption, fontWeight: "600", color: colors.foregroundMuted }}>API 参考费用</Text>
-                {kpis.cacheSavingsUsd > 0 ? (
-                  <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "600", color: colors.statusSuccess, ...tabular }}>
-                    省 {formatCurrency(kpis.cacheSavingsUsd, currency)}
-                  </Text>
-                ) : null}
-              </View>
-              <Text style={{ fontSize: 26, lineHeight: 30, fontWeight: "700", color: colors.foreground, ...tabular }}>
-                {formatCurrency(kpis.costUsd, currency)}
-              </Text>
-              <MiniSparkline
-                values={summary.sparklines.cost}
-                color={visual.seriesPalette[3] ?? colors.accent}
-                muted={colors.foregroundMuted}
-              />
-              <View
-                style={{
-                  borderTopWidth: 1,
-                  borderTopColor: tint(colors.foreground, 0.06),
-                  paddingTop: space.xs + 2,
-                }}
-              >
-                <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted, ...tabular }}>
-                  均价 {formatCurrency(kpis.avgCostUsd, currency)}/次
-                  {kpis.cacheAnomalyCount > 0 ? ` · 缓存异常 ${kpis.cacheAnomalyCount}` : ""}
-                  {kpis.routingVariantCount > 0 ? ` · 路由变体 ${kpis.routingVariantCount}` : ""}
-                </Text>
-              </View>
-            </ConsoleCard>
-          </View>
+          {/* CC Switch unified 4-KPI strip + collapsible smooth area curve */}
+          <TelemetryCcSwitchCard
+            visual={visual}
+            summary={summary}
+            currency={currency}
+            tokenUnit={tokenUnit}
+            compact={compact}
+            onJumpErrors={() => {
+              onLogsErrorsOnlyChange(true);
+              onSwitchToLogs({ errorsOnly: true });
+            }}
+          />
 
           {/* Activity Heatmap + Health Timeline */}
           <View style={{ flexDirection: compact ? "column" : "row", gap: space.md }}>

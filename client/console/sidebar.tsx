@@ -17,7 +17,7 @@ import {
 } from "../../shared/console/contracts";
 import { percent, relative } from "./format";
 import { displayLabel, shortPlan } from "./labels";
-import { antigravityBrandMark } from "./logo";
+import { antigravityBrandMark, claudeStarburstMark } from "./logo";
 import { errorMessage, messages } from "./messages";
 import { insightsMessages } from "./insightsMessages";
 import { inlinePaceFits } from "./insights/pace";
@@ -31,6 +31,7 @@ import { useAccounts } from "./useAccounts";
 const FONT_SIZE = 12;
 const ICON_SIZE = 14;
 const SIDEBAR_LOGO = { svg: antigravityBrandMark };
+const CLAUDE_LOGO = { svg: claudeStarburstMark };
 
 // Host PluginPopoverSurface is a raw canvas: 0px outer padding + 2px border, outer width clamped to [280, 420].
 const POPOVER_CHROME_X = 2;
@@ -331,7 +332,10 @@ function PopoverAccountRow({
           {group ? (
             <View style={{ gap: 3 }}>
               {hasClaudeMeters ? (
-                <Text style={{ fontSize: 10, fontWeight: "600", color: colors.foregroundMuted }}>Gemini</Text>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                  <Icon icon={SIDEBAR_LOGO} size={11} color={colors.foregroundMuted} />
+                  <Text style={{ fontSize: 10, fontWeight: "600", color: colors.foregroundMuted }}>Gemini</Text>
+                </View>
               ) : null}
               <View style={{ flexDirection: "row", gap: space.md }}>
                 <PopoverMeter colors={colors} label="5H" bucket={fiveHour} now={now} locale={locale} />
@@ -341,9 +345,12 @@ function PopoverAccountRow({
           ) : null}
           {hasClaudeMeters ? (
             <View style={{ gap: 3 }}>
-              <Text style={{ fontSize: 10, fontWeight: "600", color: colors.foregroundMuted }}>
-                {t("cooldownPool.third-party")}
-              </Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <Icon icon={CLAUDE_LOGO} size={11} color={colors.foregroundMuted} />
+                <Text style={{ fontSize: 10, fontWeight: "600", color: colors.foregroundMuted }}>
+                  {t("cooldownPool.third-party")}
+                </Text>
+              </View>
               {claudeFiveHour || claudeWeekly ? (
                 <View style={{ flexDirection: "row", gap: space.md }}>
                   <PopoverMeter colors={colors} label="5H" bucket={claudeFiveHour} now={now} locale={locale} />
@@ -768,17 +775,7 @@ export function QuotaSidebarItem({ theme, layout, currentScreen, openScreen, ope
         </View>
         {showClaudeRow ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-            <Text
-              style={{
-                width: ICON_SIZE,
-                textAlign: "center",
-                fontSize: 10,
-                fontWeight: "700",
-                color: colors.foregroundMuted,
-              }}
-            >
-              C
-            </Text>
+            <Icon icon={CLAUDE_LOGO} size={ICON_SIZE} color={colors.foregroundMuted} />
             {claudeFiveHour || claudeWeekly ? (
               <>
                 {!hideClaudeFiveHour ? (

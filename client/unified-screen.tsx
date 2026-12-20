@@ -645,7 +645,7 @@ export function UnifiedConsoleScreen({
               accessible={false}
               focusable={false}
               onPress={() => setOpenMenuId(null)}
-              style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 15 }}
+              style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 10 }}
             />
           ) : null}
 
@@ -700,7 +700,7 @@ export function UnifiedConsoleScreen({
 
           {/* TAB 1: ACCOUNTS & BILLS */}
           {activeTab === "accounts" ? (
-            <View style={{ gap: compact ? space.xl : space.xxl }}>
+            <View style={{ gap: compact ? space.xl : space.xxl, zIndex: openMenuId && !useModalMenu ? 20 : 0 }}>
               {!data && !error ? (
                 <View
                   style={{
@@ -717,13 +717,13 @@ export function UnifiedConsoleScreen({
               ) : null}
 
               {data ? (
-                <View style={{ gap: space.md, zIndex: openMenuId && !useModalMenu ? 20 : 0 }}>
+                <View style={{ gap: space.md, zIndex: openMenuId && !useModalMenu ? 30 : 0 }}>
                   {openMenuId && !useModalMenu ? (
                     <Pressable
                       accessible={false}
                       focusable={false}
                       onPress={handleCloseMenu}
-                      style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 50 }}
+                      style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 40 }}
                     />
                   ) : null}
                   <ConsoleSectionHeader visual={visual} title={t("accountsHeading")} count={data.accounts.length} />

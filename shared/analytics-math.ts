@@ -870,10 +870,12 @@ export function buildSparklines(
   startMs: number,
   endMs: number,
   buckets = 32,
-): { requests: number[]; tokens: number[]; cost: number[] } {
+): { requests: number[]; tokens: number[]; cost: number[]; cacheHitPct: number[] } {
   const reqArr = new Array<number>(buckets).fill(0);
   const tokArr = new Array<number>(buckets).fill(0);
   const costArr = new Array<number>(buckets).fill(0);
+  const promptArr = new Array<number>(buckets).fill(0);
+  const cacheArr = new Array<number>(buckets).fill(0);
   const width = Math.max(1, endMs - startMs);
   for (const r of requests) {
     if (r.timestampMs == null) continue;
@@ -881,8 +883,14 @@ export function buildSparklines(
     reqArr[idx] += 1;
     tokArr[idx] += r.totalTokens;
     costArr[idx] += r.costUsd ?? 0;
+    const prompt = r.inputTokens + r.cacheReadTokens;
+    if (prompt > 0) {
+      promptArr[idx] += prompt;
+      cacheArr[idx] += r.cacheReadTokens;
+    }
   }
-  return { requests: reqArr, tokens: tokArr, cost: costArr };
+  const cacheHitPct = promptArr.map((p, i) => (p > 0 ? Math.round((cacheArr[i] / p) * 1000) / 10 : 0));
+  return { requests: reqArr, tokens: tokArr, cost: costArr, cacheHitPct };
 }
 
 export function buildHealthTimeline(

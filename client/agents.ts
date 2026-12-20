@@ -256,44 +256,13 @@ export function observeAgents(
     const settings = telemetryStore.getSettings();
     const canAddComposerPill = typeof client.addComposerPill === "function";
 
-    // 1. Speed / Session Stats Pill (only rendered in composer when speedPillPlacement === "composer")
-    const speedLabel =
-      settings.showSpeedPill && settings.speedPillPlacement === "composer" && agent.workspaceId && snap
-        ? formatSpeedTriggerLabel({ ...snap, tokenUnit: settings.tokenUnit }, "composer")
-        : null;
-    if (!agent.workspaceId || speedLabel === null || !canAddComposerPill) {
+    // 1. Speed / Session Stats button is now rendered in the bottom composer toolbar via addComposerItem("speed")
+    // when speedPillPlacement === "composer" (and via addHeaderButton when speedPillPlacement === "header").
+    // Ensure any legacy top composer pill is removed so it never duplicates.
+    if (speedPills.has(agent.id)) {
       speedPills.get(agent.id)?.remove();
       speedPills.delete(agent.id);
       speedSigs.delete(agent.id);
-    } else {
-      const existing = speedPills.get(agent.id);
-      if (existing || composerPillReady) {
-        const title = snap
-          ? formatSpeedTriggerTitle({ ...snap, tokenUnit: settings.tokenUnit })
-          : "会话统计";
-        const sig = `${agent.workspaceId}|${speedLabel}|${title}`;
-        if (!existing || speedSigs.get(agent.id) !== sig) {
-          speedSigs.set(agent.id, sig);
-          const button: PluginButton<PluginText> = {
-            icon: "Activity",
-            title,
-            label: speedLabel,
-            behavior: { kind: "popover", Content: popovers.SessionStatsPopover },
-          };
-          if (existing) existing.update({ label: button.label, icon: button.icon, title: button.title });
-          else {
-            speedPills.set(
-              agent.id,
-              client.addComposerPill({
-                id: "agy-session-stats",
-                agentId: agent.id,
-                workspaceId: agent.workspaceId,
-                button,
-              }),
-            );
-          }
-        }
-      }
     }
 
     // 2. Optional Context Breakdown Pill (off by default to avoid duplicating antigravity-accounts pill)

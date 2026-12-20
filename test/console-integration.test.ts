@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import ts from "typescript";
+import { initialAccountFilter, updateAccountFilter } from "../client/console/statsFilters";
 import { stripSystemMessageNoise } from "../client/console/subagentNoise";
 import {
   UNIFIED_SCREEN_ID,
@@ -12,6 +13,7 @@ import {
   resolveInitialTab,
 } from "../client/unified-navigation";
 import contributeServer from "../index.server";
+import { buildSparklines } from "../shared/analytics-math";
 import { dataDir as consoleDataDir } from "../server/console/paths";
 import { AccountStore } from "../server/console/store";
 import { listAllCliAppDataDirs, locateConversationDb } from "../server/paths";
@@ -234,7 +236,7 @@ describe("antigravity-console integration", () => {
     assert.deepEqual([...(seen.get("addSidebarHeaderItem") ?? [])].sort(), ["agy-telemetry-nav"]);
     assert.deepEqual([...(seen.get("addSidebarFooterItem") ?? [])].sort(), ["accounts"]);
     assert.deepEqual([...(seen.get("addSlashCommand") ?? [])].sort(), ["telemetry"]);
-    assert.deepEqual([...(seen.get("addComposerItem") ?? [])].sort(), ["account", "context"]);
+    assert.deepEqual([...(seen.get("addComposerItem") ?? [])].sort(), ["account", "context", "speed"]);
     assert.deepEqual([...(seen.get("addAgentPanel") ?? [])].sort(), ["ARTIFACTS_PANEL_ID", "SUBAGENT_PANEL_ID"]);
   });
 
@@ -322,5 +324,49 @@ describe("antigravity-console integration", () => {
     }
 
     assert.deepEqual(violations, []);
+  });
+
+  it("usage account filter defaults to all accounts even with multiple signed-in accounts", () => {
+    const slots = [
+      { kind: "system" as const, isDefaultForNewAgents: true, email: "a@example.com", status: "signed-in" as const },
+      { kind: "profile" as const, isDefaultForNewAgents: false, email: "b@example.com", status: "signed-in" as const },
+    ];
+    const init = initialAccountFilter(slots);
+    assert.equal(init.accountId, null);
+    assert.equal(init.userPickedAccount, false);
+
+    const synced = updateAccountFilter(init, {
+      type: "sync",
+      activeEmail: "a@example.com",
+      multiple: true,
+      observedAt: 1000,
+    });
+    assert.equal(synced.accountId, null);
+
+    const picked = updateAccountFilter(synced, { type: "pick", accountId: "b@example.com" });
+    assert.equal(picked.accountId, "b@example.com");
+    assert.equal(picked.userPickedAccount, true);
+  });
+
+  it("buildSparklines includes per-bucket cacheHitPct series", () => {
+    const base = 1_700_000_000_000;
+    const spark = buildSparklines(
+      [
+        {
+          timestampMs: base + 100,
+          inputTokens: 100,
+          cacheReadTokens: 900,
+          totalTokens: 1050,
+          costUsd: 0.02,
+        } as Parameters<typeof buildSparklines>[0][number],
+      ],
+      base,
+      base + 4000,
+      4,
+    );
+    assert.equal(spark.requests.length, 4);
+    assert.equal(spark.cacheHitPct.length, 4);
+    assert.equal(spark.cacheHitPct[0], 90);
+    assert.equal(spark.cacheHitPct[1], 0);
   });
 });

@@ -1,8 +1,8 @@
 import { useRpc, useTranslation, type PluginTranslations } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { memo, useCallback, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from "react";
-import { ActivityIndicator, Pressable, Text, View } from "react-native";
+import { memo, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { ActivityIndicator, Platform, Pressable, Text, View } from "react-native";
 import {
   UNATTRIBUTED_ACCOUNT_ID,
   conversationUsageDetailRpc,
@@ -29,14 +29,15 @@ import { PricingDialog } from "./pricing";
 import { canShowUsagePeriod, initialAccountFilter, signedInDefaultProfileEmail, updateAccountFilter } from "./statsFilters";
 import { font, radius, remainingTone, space, tabular, tint, type Colors, type Tone } from "./theme";
 import { Badge, Button, Callout, ConsoleBar, ConsoleCard, ConsoleSectionHeader, consoleShadow, Divider, Muted } from "./ui";
+import { WebSmoothAreaChart } from "../web";
 
 type PressState = { pressed: boolean; hovered?: boolean };
 type ChartMetric = "tokens" | "cost" | "requests" | "tps" | "cache" | "firstToken";
 type Resource = typeof messages extends PluginTranslations<infer R> ? R : never;
 type Translate = ReturnType<typeof useTranslation<Resource>>["t"];
 
-/** The figures the tiles show, in tile order; each tile selects its own series for the chart. */
-const METRICS: readonly ChartMetric[] = ["tokens", "cost", "requests", "tps", "cache", "firstToken"];
+/** The figures the KPI strip shows, in CC Switch order; each tab switches the smooth area chart below. */
+const METRICS: readonly ChartMetric[] = ["cost", "requests", "tokens", "cache", "tps", "firstToken"];
 
 const METRIC_LABEL = {
   tokens: "stats.tokens",
@@ -256,123 +257,125 @@ function SegmentedControl<T extends string>({
   );
 }
 
-/** Neutral columns with the latest bin in the accent; the selected tile's columns all take the accent. Zero draws nothing. */
-const MiniColumns = memo(function MiniColumns({
-  visual,
-  selected,
-  values,
-}: {
-  visual: ConsoleVisualTheme;
-  selected: boolean;
-  values: ReadonlyArray<number | null>;
-}) {
-  const { colors } = visual;
-  const peak = Math.max(0, ...values.map((value) => value ?? 0));
-  const last = values.length - 1;
-  const column = selected ? tint(colors.accent, 0.42) : tint(colors.foreground, 0.18);
-  const latest = selected ? colors.accent : tint(colors.accent, 0.7);
-  return (
-    <View style={{ height: 26, flexDirection: "row", alignItems: "flex-end", gap: 2, borderBottomWidth: 1, borderBottomColor: tint(colors.foreground, 0.1) }}>
-      {values.map((value, index) => (
-        <View key={index} style={{ flex: 1, height: "100%", justifyContent: "flex-end" }}>
-          {value && peak > 0 ? (
-            <View
-              style={{
-                height: Math.max(2, (value / peak) * 24),
-                borderTopLeftRadius: 2,
-                borderTopRightRadius: 2,
-                backgroundColor: index === last ? latest : column,
-              }}
-            />
-          ) : null}
-        </View>
-      ))}
-    </View>
-  );
-});
-
-/** A figure that also selects the chart's series; the selected tile carries an accent edge and wash. */
-const StatTile = memo(function StatTile({
-  visual,
-  label,
-  value,
-  unit,
-  foot,
-  width,
-  compact = false,
-  selected,
-  onPress,
-  children,
-}: {
-  visual: ConsoleVisualTheme;
+interface KpiStripItem {
+  key: ChartMetric;
   label: string;
   value: string;
   unit?: string;
   foot: string;
-  width: number | "100%";
-  compact?: boolean;
-  selected: boolean;
-  onPress(): void;
-  children: ReactNode;
+}
+
+/** CC Switch-style horizontal clickable KPI strip with active bottom underline indicator. */
+const CcSwitchKpiStrip = memo(function CcSwitchKpiStrip({
+  visual,
+  items,
+  selected,
+  onSelect,
+  width,
+  compact,
+}: {
+  visual: ConsoleVisualTheme;
+  items: readonly KpiStripItem[];
+  selected: ChartMetric;
+  onSelect(metric: ChartMetric): void;
+  width: number;
+  compact: boolean;
 }) {
   const { colors } = visual;
-  const edge = selected ? 1.5 : 1;
-  const pad = (compact ? space.md : space.lg) - edge + 1;
+  const singleRow = !compact && width >= 740;
+  const cols = singleRow ? items.length : width >= 500 ? 3 : 2;
+  const cellBasis = singleRow ? undefined : cols === 3 ? ("33.3333%" as const) : ("50%" as const);
+
   return (
-    <Pressable
-      accessibilityRole="tab"
-      accessibilityState={{ selected }}
-      accessibilityLabel={`${label}: ${value}${unit ? ` ${unit}` : ""}. ${foot}`}
-      onPress={onPress}
-      style={(state) => ({
-        width,
-        padding: pad,
-        gap: space.xs,
-        borderRadius: radius.lg,
-        borderWidth: edge,
-        borderColor: selected ? colors.accent : (state as PressState).hovered ? visual.borderStrong : colors.border,
-        backgroundColor: colors.surface1,
-        ...consoleShadow(visual),
-      })}
+    <View
+      accessibilityRole="tablist"
+      style={{
+        flexDirection: "row",
+        flexWrap: singleRow ? "nowrap" : "wrap",
+      }}
     >
-      {selected ? (
-        <View
-          pointerEvents="none"
-          style={{
-            position: "absolute",
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            borderRadius: radius.lg - edge,
-            backgroundColor: tint(colors.accent, visual.isDark ? 0.06 : 0.04),
-          }}
-        />
-      ) : null}
-      <Text numberOfLines={1} style={{ ...font.small, color: selected ? colors.foreground : colors.foregroundMuted }}>
-        {label}
-      </Text>
-      <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.xs }}>
-        {/* Proportional figures: tabular digits look loose at display sizes. */}
-        <Text
-          numberOfLines={1}
-          style={{
-            fontSize: compact ? 22 : 26,
-            lineHeight: compact ? 28 : 32,
-            fontWeight: "600",
-            color: colors.foreground,
-            flexShrink: 1,
-          }}
-        >
-          {value}
-        </Text>
-        {unit ? <Text style={{ ...font.small, color: colors.foregroundMuted }}>{unit}</Text> : null}
-      </View>
-      <Text numberOfLines={2} style={{ ...font.caption, color: colors.foregroundMuted }}>
-        {foot}
-      </Text>
-      <View style={{ height: 26, justifyContent: "flex-end", marginTop: "auto", paddingTop: space.xs }}>{children}</View>
-    </Pressable>
+      {items.map((item, idx) => {
+        const active = item.key === selected;
+        const showRightBorder = singleRow
+          ? idx < items.length - 1
+          : idx % cols !== cols - 1;
+        return (
+          <Pressable
+            key={item.key}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: active }}
+            accessibilityLabel={`${item.label}: ${item.value}${item.unit ? ` ${item.unit}` : ""}. ${item.foot}`}
+            onPress={() => onSelect(item.key)}
+            style={(state) => ({
+              flex: singleRow ? 1 : undefined,
+              width: cellBasis,
+              minWidth: 0,
+              paddingHorizontal: compact ? space.md : space.lg,
+              paddingTop: compact ? space.md : space.md + 4,
+              paddingBottom: compact ? space.sm + 4 : space.md + 2,
+              gap: 3,
+              backgroundColor: active
+                ? tint(colors.accent, visual.isDark ? 0.05 : 0.03)
+                : (state as PressState).hovered
+                  ? tint(colors.foreground, 0.03)
+                  : "transparent",
+              borderRightWidth: showRightBorder ? 1 : 0,
+              borderRightColor: tint(colors.foreground, 0.06),
+              borderBottomWidth: !singleRow ? 1 : 0,
+              borderBottomColor: tint(colors.foreground, 0.06),
+            })}
+          >
+            <Text
+              numberOfLines={1}
+              style={{
+                ...font.caption,
+                color: active ? colors.foreground : colors.foregroundMuted,
+                fontWeight: active ? "600" : "500",
+              }}
+            >
+              {item.label}
+            </Text>
+            <View style={{ flexDirection: "row", alignItems: "baseline", gap: 3, minWidth: 0 }}>
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: compact ? 19 : 22,
+                  lineHeight: compact ? 24 : 28,
+                  fontWeight: "700",
+                  color: colors.foreground,
+                  ...tabular,
+                  flexShrink: 1,
+                }}
+              >
+                {item.value}
+              </Text>
+              {item.unit ? (
+                <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
+                  {item.unit}
+                </Text>
+              ) : null}
+            </View>
+            <Text numberOfLines={1} style={{ fontSize: 11, lineHeight: 15, color: colors.foregroundMuted }}>
+              {item.foot}
+            </Text>
+            {active ? (
+              <View
+                pointerEvents="none"
+                style={{
+                  position: "absolute",
+                  left: compact ? space.md : space.lg,
+                  right: compact ? space.md : space.lg,
+                  bottom: 0,
+                  height: 2.5,
+                  borderRadius: 2,
+                  backgroundColor: colors.accent,
+                }}
+              />
+            ) : null}
+          </Pressable>
+        );
+      })}
+    </View>
   );
 });
 
@@ -451,12 +454,14 @@ const MetricChart = memo(function MetricChart({
   metric,
   locale,
   compact,
+  embedded = false,
 }: {
   visual: ConsoleVisualTheme;
   stats: UsageStats;
   metric: ChartMetric;
   locale: string;
   compact: boolean;
+  embedded?: boolean;
 }) {
   const { t } = useTranslation(messages);
   const { colors } = visual;
@@ -497,20 +502,20 @@ const MetricChart = memo(function MetricChart({
       ),
     [bins, stats.binMs, stats.timeZone, metric, locale, t],
   );
-  const chartHeight = 140;
+  const chartHeight = 156;
   const plotTop = 8;
   const plotHeight = chartHeight - plotTop - 4;
   const topLabel = axisTicks[0] ?? "";
-  const axisWidth = Math.max(28, topLabel.length * 7.5);
+  const axisWidth = Math.max(30, topLabel.length * 7.5);
   const bin = bins[selected];
   const periodKey = stats.binMs >= 86_400_000 ? "stats.perDay" : stats.binMs >= 6 * 3_600_000 ? "stats.perSixHours" : "stats.perHour";
   const columnWidth = bins.length > 0 ? plotWidth / bins.length : 0;
   const tooltipBin = pointer !== null ? bins[pointer] : undefined;
   const tooltipCenter = pointer === null ? 0 : (pointer + 0.5) * columnWidth;
-  // Beside the bar, on the roomier side, when it fits; otherwise centered on the bar and kept inside the plot.
+  // Beside the point, on the roomier side, when it fits; otherwise centered and kept inside the plot.
   const tooltipWidth = Math.min(210, plotWidth);
-  const rightOfBar = tooltipCenter + columnWidth / 2 + 6;
-  const leftOfBar = tooltipCenter - columnWidth / 2 - 6 - tooltipWidth;
+  const rightOfBar = tooltipCenter + Math.max(12, columnWidth / 2 + 6);
+  const leftOfBar = tooltipCenter - Math.max(12, columnWidth / 2 + 6) - tooltipWidth;
   const fitsRight = rightOfBar + tooltipWidth <= plotWidth;
   const fitsLeft = leftOfBar >= 0;
   const centered = Math.min(Math.max(tooltipCenter - tooltipWidth / 2, 0), plotWidth - tooltipWidth);
@@ -527,36 +532,35 @@ const MetricChart = memo(function MetricChart({
           ? rightOfBar
           : centered;
 
-  return (
-    <ConsoleCard visual={visual} style={{ padding: space.lg }}>
-      <Pressable
-        accessible={false}
-        focusable={false}
-        onPress={() => {
-          if (!hoverPointer.current) {
-            setHovered(null);
-            setPointer(null);
-          }
+  const isWeb = Platform.OS === "web";
+  const content = (
+    <Pressable
+      accessible={false}
+      focusable={false}
+      onPress={() => {
+        if (!hoverPointer.current) {
+          setHovered(null);
+          setPointer(null);
+        }
+      }}
+      style={{ gap: space.sm + 2 }}
+    >
+      <View
+        style={{
+          flexDirection: compact ? "column" : "row",
+          alignItems: compact ? "flex-start" : "baseline",
+          gap: compact ? 2 : space.md,
         }}
-        style={{ gap: space.md }}
       >
-        <View
-          style={{
-            flexDirection: compact ? "column" : "row",
-            alignItems: compact ? "flex-start" : "baseline",
-            gap: compact ? 2 : space.md,
-          }}
-        >
-        <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.sm, flex: compact ? undefined : 1, minWidth: 0 }}>
-          <Text numberOfLines={1} style={{ ...font.heading, color: colors.foreground, flexShrink: 1 }}>
-            {t(METRIC_LABEL[metric])}
-          </Text>
-          <Text numberOfLines={1} style={{ ...font.small, color: colors.foregroundMuted }}>
-            {stats.binMs < 3_600_000 ? t("stats.perMinutes", { count: stats.binMs / 60_000 }) : t(periodKey)}
+        <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.xs + 2, flex: compact ? undefined : 1, minWidth: 0 }}>
+          <Text numberOfLines={1} style={{ ...font.small, fontWeight: "600", color: colors.foregroundMuted, flexShrink: 1 }}>
+            {`${t(METRIC_LABEL[metric])} · ${
+              stats.binMs < 3_600_000 ? t("stats.perMinutes", { count: stats.binMs / 60_000 }) : t(periodKey)
+            }`}
           </Text>
         </View>
         {bin ? (
-          <Text numberOfLines={1} style={{ ...font.small, color: colors.foregroundMuted }}>
+          <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
             {`${binLabel(bin, stats.binMs, locale, stats.timeZone)}   `}
             <Text style={{ color: colors.foreground, fontWeight: "600", ...tabular }}>
               {bin.requests === 0 ? t("stats.noRequests") : metricText(bin, metric, locale, t)}
@@ -586,68 +590,89 @@ const MetricChart = memo(function MetricChart({
         </View>
         <View style={{ flex: 1 }} onLayout={(event) => setPlotWidth(event.nativeEvent.layout.width)}>
           <View style={{ height: chartHeight }}>
-            <View style={{ position: "absolute", left: 0, right: 0, top: plotTop, height: 1, backgroundColor: tint(colors.foreground, 0.05) }} />
-            <View style={{ position: "absolute", left: 0, right: 0, top: plotTop + plotHeight / 2, height: 1, backgroundColor: tint(colors.foreground, 0.05) }} />
-            <View style={{ position: "absolute", left: 0, right: 0, top: plotTop + plotHeight, height: 1, backgroundColor: tint(colors.foreground, 0.12) }} />
-            <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: chartHeight - plotTop - plotHeight, flexDirection: "row" }}>
-              {bins.map((entry, index) => {
-                const active = index === selected;
-                const val = rawValues[index] ?? 0;
-                const height = val > 0 && peak > 0 ? Math.max(3, Math.min(1, val / peak) * plotHeight) : 0;
-                return (
-                  <Pressable
-                    key={entry.start}
-                    accessibilityRole="button"
-                    accessibilityLabel={barLabels[index]}
-                    onHoverIn={() => {
-                      hoverPointer.current = true;
-                      setHovered(index);
-                      setPointer(index);
-                    }}
-                    onHoverOut={() => {
-                      hoverPointer.current = false;
-                      setHovered((current) => (current === index ? null : current));
-                      setPointer((current) => (current === index ? null : current));
-                    }}
-                    onPress={(event) => {
-                      event.stopPropagation?.();
-                      if (hoverPointer.current) {
-                        setHovered(index);
-                        setPointer(index);
-                        return;
-                      }
-                      setHovered((current) => (current === index ? null : index));
-                      setPointer((current) => (current === index ? null : index));
-                    }}
-                    style={(state) => ({
-                      flex: 1,
-                      height: "100%",
-                      alignItems: "center",
-                      justifyContent: "flex-end",
-                      backgroundColor: active
-                        ? tint(colors.foreground, 0.04)
-                        : (state as PressState).hovered
-                          ? tint(colors.foreground, 0.03)
-                          : "transparent",
-                    })}
-                  >
-                    {height > 0 ? (
-                      <View
-                        style={{
-                          width: "62%",
-                          maxWidth: 24,
-                          height,
-                          borderTopLeftRadius: 3,
-                          borderTopRightRadius: 3,
-                          backgroundColor: active ? colors.accent : bar,
+            {isWeb ? (
+              <WebSmoothAreaChart
+                values={rawValues}
+                peak={peak}
+                lineColor={colors.accent}
+                mutedColor={colors.foregroundMuted}
+                gridColor={colors.foreground}
+                width={plotWidth > 0 ? plotWidth : 640}
+                height={chartHeight}
+                plotTop={plotTop}
+                plotBottom={4}
+                selectedIndex={pointer}
+                onSelectIndex={(idx) => {
+                  hoverPointer.current = idx !== null;
+                  setHovered(idx);
+                  setPointer(idx);
+                }}
+              />
+            ) : (
+              <>
+                <View style={{ position: "absolute", left: 0, right: 0, top: plotTop, height: 1, backgroundColor: tint(colors.foreground, 0.05) }} />
+                <View style={{ position: "absolute", left: 0, right: 0, top: plotTop + plotHeight / 2, height: 1, backgroundColor: tint(colors.foreground, 0.05) }} />
+                <View style={{ position: "absolute", left: 0, right: 0, top: plotTop + plotHeight, height: 1, backgroundColor: tint(colors.foreground, 0.12) }} />
+                <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: chartHeight - plotTop - plotHeight, flexDirection: "row" }}>
+                  {bins.map((entry, index) => {
+                    const active = index === selected;
+                    const val = rawValues[index] ?? 0;
+                    const height = val > 0 && peak > 0 ? Math.max(3, Math.min(1, val / peak) * plotHeight) : 0;
+                    return (
+                      <Pressable
+                        key={entry.start}
+                        accessibilityRole="button"
+                        accessibilityLabel={barLabels[index]}
+                        onHoverIn={() => {
+                          hoverPointer.current = true;
+                          setHovered(index);
+                          setPointer(index);
                         }}
-                      />
-                    ) : null}
-                  </Pressable>
-                );
-              })}
-            </View>
-
+                        onHoverOut={() => {
+                          hoverPointer.current = false;
+                          setHovered((current) => (current === index ? null : current));
+                          setPointer((current) => (current === index ? null : current));
+                        }}
+                        onPress={(event) => {
+                          event.stopPropagation?.();
+                          if (hoverPointer.current) {
+                            setHovered(index);
+                            setPointer(index);
+                            return;
+                          }
+                          setHovered((current) => (current === index ? null : index));
+                          setPointer((current) => (current === index ? null : index));
+                        }}
+                        style={(state) => ({
+                          flex: 1,
+                          height: "100%",
+                          alignItems: "center",
+                          justifyContent: "flex-end",
+                          backgroundColor: active
+                            ? tint(colors.foreground, 0.04)
+                            : (state as PressState).hovered
+                              ? tint(colors.foreground, 0.03)
+                              : "transparent",
+                        })}
+                      >
+                        {height > 0 ? (
+                          <View
+                            style={{
+                              width: "62%",
+                              maxWidth: 24,
+                              height,
+                              borderTopLeftRadius: 3,
+                              borderTopRightRadius: 3,
+                              backgroundColor: active ? colors.accent : bar,
+                            }}
+                          />
+                        ) : null}
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </>
+            )}
           </View>
           <View style={{ flexDirection: "row", marginTop: space.xs, height: 16 }}>
             {bins.map((entry, index) => (
@@ -670,62 +695,70 @@ const MetricChart = memo(function MetricChart({
               </View>
             ))}
           </View>
-            {tooltipBin && columnWidth > 0 ? (
-              <View
-                pointerEvents="none"
-                style={{
-                  position: "absolute",
-                  zIndex: 10,
-                  top: 0,
-                  left: tooltipLeft,
-                  width: tooltipWidth,
-                  padding: space.sm + 2,
-                  gap: 3,
-                  borderRadius: radius.md,
-                  borderWidth: 1,
-                  borderColor: visual.borderStrong,
-                  backgroundColor: colors.surface2,
-                  shadowColor: "#000000",
-                  shadowOpacity: visual.isDark ? 0.35 : 0.08,
-                  shadowRadius: 10,
-                  shadowOffset: { width: 0, height: 4 },
-                  elevation: 4,
-                }}
-              >
-                <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, marginBottom: 2 }}>
-                  {binLabel(tooltipBin, stats.binMs, locale, stats.timeZone)}
-                </Text>
-                {tooltipBin.requests === 0 ? (
-                  <Text style={{ ...font.small, color: colors.foreground }}>{t("stats.noRequests")}</Text>
-                ) : (
-                  METRICS.map((item) => (
-                    <View key={item} style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-                      <Text numberOfLines={1} style={{ ...font.caption, color: item === metric ? colors.foreground : colors.foregroundMuted, flex: 1 }}>
-                        {t(METRIC_LABEL[item])}
-                      </Text>
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          ...font.caption,
-                          ...tabular,
-                          color: colors.foreground,
-                          fontWeight: item === metric ? "600" : "400",
-                        }}
-                      >
-                        {item === "requests"
-                          ? integer(tooltipBin.requests, locale)
-                          : item === "tokens"
-                            ? tokens(derive(tooltipBin).totalTokens)
-                            : metricText(tooltipBin, item, locale, t)}
-                      </Text>
-                    </View>
-                  ))
-                )}
-              </View>
-            ) : null}
+          {tooltipBin && columnWidth > 0 ? (
+            <View
+              pointerEvents="none"
+              style={{
+                position: "absolute",
+                zIndex: 10,
+                top: 0,
+                left: tooltipLeft,
+                width: tooltipWidth,
+                padding: space.sm + 2,
+                gap: 3,
+                borderRadius: radius.md,
+                borderWidth: 1,
+                borderColor: visual.borderStrong,
+                backgroundColor: colors.surface2,
+                shadowColor: "#000000",
+                shadowOpacity: visual.isDark ? 0.35 : 0.08,
+                shadowRadius: 10,
+                shadowOffset: { width: 0, height: 4 },
+                elevation: 4,
+              }}
+            >
+              <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, marginBottom: 2 }}>
+                {binLabel(tooltipBin, stats.binMs, locale, stats.timeZone)}
+              </Text>
+              {tooltipBin.requests === 0 ? (
+                <Text style={{ ...font.small, color: colors.foreground }}>{t("stats.noRequests")}</Text>
+              ) : (
+                METRICS.map((item) => (
+                  <View key={item} style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+                    <Text numberOfLines={1} style={{ ...font.caption, color: item === metric ? colors.foreground : colors.foregroundMuted, flex: 1 }}>
+                      {t(METRIC_LABEL[item])}
+                    </Text>
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        ...font.caption,
+                        ...tabular,
+                        color: colors.foreground,
+                        fontWeight: item === metric ? "600" : "400",
+                      }}
+                    >
+                      {item === "requests"
+                        ? integer(tooltipBin.requests, locale)
+                        : item === "tokens"
+                          ? tokens(derive(tooltipBin).totalTokens)
+                          : metricText(tooltipBin, item, locale, t)}
+                    </Text>
+                  </View>
+                ))
+              )}
+            </View>
+          ) : null}
         </View>
       </View>
-      </Pressable>
+    </Pressable>
+  );
+
+  if (embedded) {
+    return <View style={{ paddingHorizontal: space.lg, paddingTop: space.md, paddingBottom: space.lg }}>{content}</View>;
+  }
+  return (
+    <ConsoleCard visual={visual} style={{ padding: space.lg }}>
+      {content}
     </ConsoleCard>
   );
 });
@@ -2359,6 +2392,7 @@ export const UsageSection = memo(function UsageSection({
   const [{ accountId, userPickedAccount }, dispatchAccount] = useReducer(updateAccountFilter, accounts, initialAccountFilter);
   const [selectedModel, setSelectedModel] = useState<string | null>(null);
   const [metric, setMetric] = useState<ChartMetric>("tokens");
+  const [chartExpanded, setChartExpanded] = useState(true);
   const [pricingOpen, setPricingOpen] = useState<{ open: boolean; focusKey?: string | null }>({ open: false });
   const [auditTarget, setAuditTarget] = useState<AuditTarget | null>(null);
   const lastHandledFocusId = useRef<FocusConversationId | null>(null);
@@ -2391,42 +2425,7 @@ export const UsageSection = memo(function UsageSection({
       model: null,
     });
   }, [focusConversationId, stats]);
-  const gap = compact ? space.md : space.lg;
-  // The console caps its content at 980 points, so six tiles never fit in one row.
-  const columns = width >= 600 ? 3 : 2;
-  const tileWidth = Math.floor((width - gap * (columns - 1)) / columns);
   const totals = useMemo(() => (stats ? derive(stats.totals) : null), [stats]);
-  const sparklines = useMemo(() => {
-    if (!stats) {
-      return {
-        tokens: [] as Array<number | null>,
-        cost: [] as Array<number | null>,
-        requests: [] as Array<number | null>,
-        tps: [] as Array<number | null>,
-        firstToken: [] as Array<number | null>,
-      };
-    }
-    const tokensSeries: number[] = [];
-    const costSeries: number[] = [];
-    const requestsSeries: number[] = [];
-    const tpsSeries: Array<number | null> = [];
-    const firstTokenSeries: Array<number | null> = [];
-    for (const bin of stats.bins) {
-      const figures = derive(bin);
-      tokensSeries.push(figures.totalTokens);
-      costSeries.push(bin.cost);
-      requestsSeries.push(bin.requests);
-      tpsSeries.push(figures.tps);
-      firstTokenSeries.push(figures.firstToken);
-    }
-    return {
-      tokens: tokensSeries,
-      cost: costSeries,
-      requests: requestsSeries,
-      tps: tpsSeries,
-      firstToken: firstTokenSeries,
-    };
-  }, [stats]);
   const handleEditPricing = useCallback((pricingKey: string) => {
     setPricingOpen({ open: true, focusKey: pricingKey });
   }, []);
@@ -2494,14 +2493,70 @@ export const UsageSection = memo(function UsageSection({
     if (accountWeeklyEstimates && !isPlaceholder) onWeeklyEstimatesChange?.(accountWeeklyEstimates);
   }, [accountWeeklyEstimates, isPlaceholder, onWeeklyEstimatesChange]);
   const unpriced = stats ? stats.totals.requests - stats.totals.pricedRequests : 0;
-  const tile = (key: ChartMetric) => ({
-    visual,
-    width: tileWidth,
-    compact,
-    label: t(METRIC_LABEL[key]),
-    selected: metric === key,
-    onPress: () => setMetric(key),
-  });
+  const kpiItems: KpiStripItem[] = [
+    {
+      key: "cost",
+      label: t(METRIC_LABEL.cost),
+      value: totals?.cost !== null && totals?.cost !== undefined ? usd(totals.cost, locale) : "—",
+      foot:
+        totals?.costPerRequest !== null && totals?.costPerRequest !== undefined
+          ? unpriced > 0
+            ? t("stats.costWithUnpriced", { avg: usd(totals.costPerRequest, locale), unpriced })
+            : stats?.hasCustomPricing
+              ? t("stats.costAvgCustom", { avg: usd(totals.costPerRequest, locale) })
+              : t("stats.costAvg", { avg: usd(totals.costPerRequest, locale) })
+          : totals && totals.requests > 0
+            ? t("stats.costAllUnpriced")
+            : " ",
+    },
+    {
+      key: "requests",
+      label: t(METRIC_LABEL.requests),
+      value: totals ? integer(totals.requests, locale) : "—",
+      foot: stats
+        ? hasSubagents && scope === "all" && !selectedModel
+          ? t("stats.splitSummary", {
+              main: integer(stats.breakdown.main.requests, locale),
+              subagent: integer(stats.breakdown.subagent.requests, locale),
+            })
+          : t("stats.conversations", { count: stats.conversations, value: integer(stats.conversations, locale) })
+        : " ",
+    },
+    {
+      key: "tokens",
+      label: t(METRIC_LABEL.tokens),
+      value: totals ? tokens(totals.totalTokens) : "—",
+      foot:
+        totals && stats
+          ? [
+              t("stats.tokensSplit", { input: tokens(totals.prompt), output: tokens(stats.totals.output) }),
+              stats.totals.compactions > 0 ? ti("compactions", { count: stats.totals.compactions }) : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")
+          : " ",
+    },
+    {
+      key: "cache",
+      label: t(METRIC_LABEL.cache),
+      value: totals?.cacheRate !== null && totals?.cacheRate !== undefined ? percent(totals.cacheRate, locale) : "—",
+      foot: stats ? t("stats.cachedTokens", { value: tokens(stats.totals.cached) }) : " ",
+    },
+    {
+      key: "tps",
+      label: t(METRIC_LABEL.tps),
+      value: tpsLabel(totals?.tps ?? null),
+      unit: "tok/s",
+      foot: totals?.output !== null && totals?.output !== undefined ? t("stats.avgOutput", { value: tokens(Math.round(totals.output)) }) : " ",
+    },
+    {
+      key: "firstToken",
+      label: t(METRIC_LABEL.firstToken),
+      value: totals?.firstToken !== null && totals?.firstToken !== undefined ? secondsLabel(totals.firstToken).replace(" s", "") : "—",
+      unit: "s",
+      foot: totals?.context !== null && totals?.context !== undefined ? t("stats.avgContext", { value: tokens(Math.round(totals.context)) }) : " ",
+    },
+  ];
 
   return (
     <View style={{ gap: space.md }}>
@@ -2538,44 +2593,116 @@ export const UsageSection = memo(function UsageSection({
             </View>
           }
         />
-        {showAccountControls || selectedModel ? (
+
+        {/* CC Switch-style unified filter toolbar: Range + Account (defaults to 全部账号) + Model chip */}
+        <View style={{ gap: space.xs }}>
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
+            <SegmentedControl<StatsRange>
+              visual={visual}
+              value={range}
+              onChange={setRange}
+              options={[
+                { value: "weekly", label: t("stats.range.weekly") },
+                { value: "24h", label: t("stats.range.24h") },
+                { value: "7d", label: t("stats.range.7d") },
+                { value: "30d", label: t("stats.range.30d") },
+              ]}
+            />
             {showAccountControls ? (
               <AccountSelect visual={visual} modalColors={modalColors} choices={choices} value={accountId} onChange={handleSelectAccount} />
             ) : null}
             {selectedModel ? (
-              <Button colors={colors} size="sm" variant="ghost" icon="X" label={t("stats.filterModel", { model: selectedModel })}
-                onPress={() => setSelectedModel(null)} />
+              <Button
+                colors={colors}
+                size="sm"
+                variant="ghost"
+                icon="X"
+                label={t("stats.filterModel", { model: selectedModel })}
+                onPress={() => setSelectedModel(null)}
+              />
             ) : null}
           </View>
-        ) : null}
-      </View>
-
-      <ActivityCalendar visual={visual} width={width} compact={compact} scope={scope} accountId={accountId} model={selectedModel} />
-
-      <View style={{ gap: space.xs }}>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
-          <SegmentedControl<StatsRange>
-            visual={visual} value={range} onChange={setRange}
-            options={[
-              { value: "weekly", label: t("stats.range.weekly") },
-              { value: "24h", label: t("stats.range.24h") },
-              { value: "7d", label: t("stats.range.7d") },
-              { value: "30d", label: t("stats.range.30d") },
-            ]}
-          />
+          {stats ? (
+            <Text selectable style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
+              {showRangeText ? windowText(stats, locale, t) : t("loading")}
+              {showRangeText && stats.range === "weekly" && stats.weeklyWindow?.accountId && !accountId && showAccountControls
+                ? ` · ${t("stats.weeklyAnchor", { email: stats.weeklyWindow.accountId })}`
+                : ""}
+            </Text>
+          ) : query.isFetching ? (
+            <ActivityIndicator size="small" color={colors.accent} />
+          ) : null}
+          {query.error ? <Muted colors={colors}>{errorMessage(query.error)}</Muted> : null}
         </View>
-        {stats ? (
-          <Text selectable style={{ ...font.small, ...tabular, color: colors.foregroundMuted }}>
-            {showRangeText ? windowText(stats, locale, t) : t("loading")}
-            {showRangeText && stats.range === "weekly" && stats.weeklyWindow?.accountId && !accountId && showAccountControls
-              ? ` · ${t("stats.weeklyAnchor", { email: stats.weeklyWindow.accountId })}` : ""}
-          </Text>
-        ) : query.isFetching ? <ActivityIndicator size="small" color={colors.accent} /> : null}
-        {query.error ? <Muted colors={colors}>{errorMessage(query.error)}</Muted> : null}
       </View>
 
       <View style={{ gap: space.md, opacity: query.isPlaceholderData ? 0.6 : 1 }}>
+        {/* CC Switch unified KPI strip + collapsible smooth area curve card */}
+        <ConsoleCard visual={visual} style={{ marginBottom: chartExpanded ? 0 : space.sm }}>
+          <CcSwitchKpiStrip
+            visual={visual}
+            items={kpiItems}
+            selected={metric}
+            onSelect={(nextMetric) => {
+              setMetric(nextMetric);
+              if (!chartExpanded) setChartExpanded(true);
+            }}
+            width={width}
+            compact={compact}
+          />
+          <View
+            style={{
+              height: 1,
+              backgroundColor: tint(colors.foreground, 0.08),
+              alignItems: "center",
+              justifyContent: "center",
+              zIndex: 5,
+            }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={chartExpanded ? "收起趋势曲线" : "展开趋势曲线"}
+              onPress={() => setChartExpanded((v) => !v)}
+              style={(state) => ({
+                width: 24,
+                height: 24,
+                borderRadius: 12,
+                alignItems: "center",
+                justifyContent: "center",
+                borderWidth: 1,
+                borderColor: (state as PressState).hovered ? colors.accent : visual.borderStrong,
+                backgroundColor: colors.surface2,
+              })}
+            >
+              <Icon
+                name={chartExpanded ? "ChevronUp" : "ChevronDown"}
+                size={13}
+                color={colors.foregroundMuted}
+              />
+            </Pressable>
+          </View>
+          {chartExpanded ? (
+            stats && stats.totals.requests > 0 ? (
+              <MetricChart
+                visual={visual}
+                stats={stats}
+                metric={metric}
+                locale={locale}
+                compact={compact || width < 640}
+                embedded
+              />
+            ) : stats && stats.totals.requests === 0 ? (
+              <View style={{ padding: space.xl, alignItems: "center" }}>
+                <Muted colors={colors}>{t("stats.empty")}</Muted>
+              </View>
+            ) : (
+              <View style={{ padding: space.xl, alignItems: "center" }}>
+                <ActivityIndicator size="small" color={colors.accent} />
+              </View>
+            )
+          ) : null}
+        </ConsoleCard>
+
         {showRangeText && stats && stats.range === "weekly" && accountId !== UNATTRIBUTED_ACCOUNT_ID ? (
           accountId === null && multipleAccounts ? (
             <AllAccountsEstimate
@@ -2590,96 +2717,8 @@ export const UsageSection = memo(function UsageSection({
             <SingleAccountEstimate visual={visual} estimates={stats.weeklyEstimates} locale={locale} t={t} />
           ) : null
         ) : null}
-        <View accessibilityRole="tablist" style={{ flexDirection: "row", flexWrap: "wrap", gap }}>
-          <StatTile
-            {...tile("tokens")}
-            value={totals ? tokens(totals.totalTokens) : "—"}
-            foot={
-              totals && stats
-                ? [
-                    t("stats.tokensSplit", { input: tokens(totals.prompt), output: tokens(stats.totals.output) }),
-                    stats.totals.compactions > 0 ? ti("compactions", { count: stats.totals.compactions }) : null,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")
-                : " "
-            }
-          >
-            <MiniColumns visual={visual} selected={metric === "tokens"} values={sparklines.tokens} />
-          </StatTile>
-          <StatTile
-            {...tile("cost")}
-            value={totals?.cost !== null && totals?.cost !== undefined ? usd(totals.cost, locale) : "—"}
-            foot={
-              totals?.costPerRequest !== null && totals?.costPerRequest !== undefined
-                ? unpriced > 0
-                  ? t("stats.costWithUnpriced", { avg: usd(totals.costPerRequest, locale), unpriced })
-                  : stats?.hasCustomPricing
-                    ? t("stats.costAvgCustom", { avg: usd(totals.costPerRequest, locale) })
-                    : t("stats.costAvg", { avg: usd(totals.costPerRequest, locale) })
-                : totals && totals.requests > 0
-                  ? t("stats.costAllUnpriced")
-                  : " "
-            }
-          >
-            <MiniColumns visual={visual} selected={metric === "cost"} values={sparklines.cost} />
-          </StatTile>
-          <StatTile
-            {...tile("requests")}
-            value={totals ? integer(totals.requests, locale) : "—"}
-            foot={
-              stats
-                ? hasSubagents && scope === "all" && !selectedModel
-                  ? t("stats.splitSummary", {
-                      main: integer(stats.breakdown.main.requests, locale),
-                      subagent: integer(stats.breakdown.subagent.requests, locale),
-                    })
-                  : t("stats.conversations", { count: stats.conversations, value: integer(stats.conversations, locale) })
-                : " "
-            }
-          >
-            <MiniColumns visual={visual} selected={metric === "requests"} values={sparklines.requests} />
-          </StatTile>
-          <StatTile
-            {...tile("tps")}
-            value={tpsLabel(totals?.tps ?? null)}
-            unit="tok/s"
-            foot={totals?.output !== null && totals?.output !== undefined ? t("stats.avgOutput", { value: tokens(Math.round(totals.output)) }) : " "}
-          >
-            <MiniColumns visual={visual} selected={metric === "tps"} values={sparklines.tps} />
-          </StatTile>
-          <StatTile
-            {...tile("cache")}
-            value={totals?.cacheRate !== null && totals?.cacheRate !== undefined ? percent(totals.cacheRate, locale) : "—"}
-            foot={stats ? t("stats.cachedTokens", { value: tokens(stats.totals.cached) }) : " "}
-          >
-            <View style={{ paddingBottom: 4 }}>
-              <ConsoleBar
-                visual={visual}
-                fraction={totals?.cacheRate ?? 0}
-                tone={totals?.cacheRate === null ? "neutral" : "accent"}
-                height={6}
-              />
-            </View>
-          </StatTile>
-          <StatTile
-            {...tile("firstToken")}
-            value={totals?.firstToken !== null && totals?.firstToken !== undefined ? secondsLabel(totals.firstToken).replace(" s", "") : "—"}
-            unit="s"
-            foot={totals?.context !== null && totals?.context !== undefined ? t("stats.avgContext", { value: tokens(Math.round(totals.context)) }) : " "}
-          >
-            <MiniColumns visual={visual} selected={metric === "firstToken"} values={sparklines.firstToken} />
-          </StatTile>
-        </View>
 
-        {stats && stats.totals.requests === 0 ? (
-          <ConsoleCard visual={visual} style={{ padding: space.xl, alignItems: "center" }}>
-            <Muted colors={colors}>{t("stats.empty")}</Muted>
-          </ConsoleCard>
-        ) : null}
-        {stats && stats.totals.requests > 0 ? (
-          <MetricChart visual={visual} stats={stats} metric={metric} locale={locale} compact={compact || width < 640} />
-        ) : null}
+        <ActivityCalendar visual={visual} width={width} compact={compact} scope={scope} accountId={accountId} model={selectedModel} />
         {stats && showAccountControls ? (
           <AccountTable
             visual={visual}

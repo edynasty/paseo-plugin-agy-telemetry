@@ -374,6 +374,7 @@ export const DashboardSummaryResponseSchema = z.object({
     requests: z.array(z.number()),
     tokens: z.array(z.number()),
     cost: z.array(z.number()),
+    cacheHitPct: z.array(z.number()).optional(),
   }),
   heatmap: z.object({
     startDate: z.string(),
