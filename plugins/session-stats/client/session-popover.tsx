@@ -5,7 +5,7 @@ import {
   type PluginComposerItemProps,
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { ContextBreakdown, SessionTelemetrySnapshot } from "../shared/contracts";
 import {
@@ -661,6 +661,41 @@ export function createSessionStatsPopover() {
   };
 }
 
+function useComposerSessionSnapshot(
+  client: PluginClientContext,
+  composer: ReturnType<typeof useComposer>,
+  enabled = true,
+): SessionTelemetrySnapshot | null {
+  const lockedAgentIdRef = useRef<string | null>(null);
+  const lockedProviderRef = useRef<string | null>(null);
+
+  if (!enabled || composer.context !== "agent") {
+    if (composer.context !== "agent") {
+      lockedAgentIdRef.current = null;
+      lockedProviderRef.current = null;
+    }
+    return null;
+  }
+
+  const provider = composer.agent.provider ?? null;
+  if (lockedProviderRef.current && provider && lockedProviderRef.current !== provider) {
+    lockedAgentIdRef.current = null;
+    lockedProviderRef.current = null;
+  }
+
+  const resolvedId = telemetryStore.resolveComposerAgentId(
+    composer,
+    (id) => client.composers({ agentId: id }),
+    lockedAgentIdRef.current,
+  );
+  if (resolvedId) {
+    lockedAgentIdRef.current = resolvedId;
+    lockedProviderRef.current = provider;
+    return telemetryStore.getSession(resolvedId) ?? null;
+  }
+  return null;
+}
+
 export function createSessionStatsComposerItem(
   client: PluginClientContext,
   isLeaseActive: () => boolean,
@@ -672,23 +707,16 @@ export function createSessionStatsComposerItem(
     const active = useSyncExternalStore(subscribeLease, isLeaseActive);
     useSyncExternalStore(telemetryStore.subscribe, telemetryStore.snapshot);
     const settings = telemetryStore.getSettings();
+    const enabled =
+      active &&
+      composer.context === "agent" &&
+      settings.showSpeedPill &&
+      settings.speedPillPlacement === "composer";
+    const snap = useComposerSessionSnapshot(client, composer, enabled);
 
-    if (
-      !active ||
-      composer.context !== "agent" ||
-      !settings.showSpeedPill ||
-      settings.speedPillPlacement !== "composer"
-    ) {
+    if (!enabled || !snap) {
       return null;
     }
-
-    const rawMetaId = composer.agent.metadata[AGENT_ID_METADATA_KEY];
-    const metaAgentId = typeof rawMetaId === "string" && rawMetaId.length > 0 ? rawMetaId : null;
-    const snap =
-      (metaAgentId ? telemetryStore.getSession(metaAgentId) : null) ??
-      telemetryStore.resolveComposerSession(composer, (id) => client.composers({ agentId: id }));
-
-    if (!snap) return null;
 
     const label = formatSpeedTriggerLabel({ ...snap, tokenUnit: settings.tokenUnit }, "composer");
     if (!label) return null;

@@ -20,7 +20,7 @@ import { tint } from "./console/theme";
 import { AccountsClientContext, useAccounts } from "./console/useAccounts";
 import {
   SessionStatsBottomTrigger,
-  resolveComposerSessionSnapshot,
+  useComposerSessionSnapshot,
 } from "./session-popover";
 import { telemetryStore } from "./store";
 
@@ -46,6 +46,12 @@ function UnifiedBottomCapsuleInner(
     isAntigravityProvider(composer.agent.provider) &&
     Boolean(agentId);
   const autoCompact = useAutoCompact(isAgyAgent);
+  const settings = telemetryStore.getSettings();
+  const snap = useComposerSessionSnapshot(
+    client,
+    composer,
+    composer.context === "agent" && settings.showSpeedPill && settings.speedPillPlacement === "composer",
+  );
 
   if (composer.context !== "agent") {
     return null;
@@ -62,11 +68,6 @@ function UnifiedBottomCapsuleInner(
       !(native && accountsData!.hiddenUi.nativeContext) &&
       Boolean(usage || autoCompact.data);
 
-  const settings = telemetryStore.getSettings();
-  const snap =
-    settings.showSpeedPill && settings.speedPillPlacement === "composer"
-      ? resolveComposerSessionSnapshot(client, composer)
-      : null;
   const rightLabel = snap
     ? formatSpeedTriggerLabel({ ...snap, tokenUnit: settings.tokenUnit }, "composer")
     : "";
@@ -98,7 +99,7 @@ function UnifiedBottomCapsuleInner(
             backgroundColor: tint(colors.foreground, 0.13),
           }}
         />
-        <SessionStatsBottomTrigger {...props} client={client} splitPosition="right" />
+        <SessionStatsBottomTrigger {...props} client={client} splitPosition="right" snapshot={snap} />
       </View>
     );
   }
@@ -107,7 +108,7 @@ function UnifiedBottomCapsuleInner(
     return <AgentContextItem {...props} splitPosition="solo" compactOnly={externalConsoleActive} />;
   }
 
-  return <SessionStatsBottomTrigger {...props} client={client} splitPosition="solo" />;
+  return <SessionStatsBottomTrigger {...props} client={client} splitPosition="solo" snapshot={snap} />;
 }
 
 export function createUnifiedBottomCapsule(

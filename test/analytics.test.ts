@@ -9,7 +9,7 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { observeAgents } from "../client/agents";
 import { TelemetryStore } from "../client/store";
 import { sessionTelemetryBatchRpc } from "../shared/contracts";
-import type { SqliteModule } from "../server/adapters/builder";
+import { buildProviderTelemetrySnapshot, type SqliteModule } from "../server/adapters/builder";
 import { clearClaudeCache, readClaudeSessionTelemetry } from "../server/adapters/claude";
 import { clearCodexCache, readCodexSessionTelemetry } from "../server/adapters/codex";
 import { clearDevinCache, readDevinSessionTelemetry } from "../server/adapters/devin";
@@ -721,6 +721,174 @@ describe("telemetry-store", () => {
 
     store.deleteSession("agent-1");
     assert.equal(store.resolveComposerSession({})?.conversationId, "conv-2");
+  });
+
+  it("matches a streaming non-AGY composer by fingerprint or lockedAgentId instead of leaking another provider", () => {
+    const store = new TelemetryStore();
+    const ompSnap = {
+      ...makeSessionSnapshot("agent-omp", "conv-omp", 5000),
+      provider: "omp",
+      providerLabel: "OMP",
+    };
+    const devinSnap = {
+      ...makeSessionSnapshot("agent-devin", "conv-devin", 3000),
+      provider: "devin-acp",
+      providerLabel: "Devin",
+    };
+
+    store.trackAgentsBatch(["agent-omp", "agent-devin"]);
+    store.setSessionsBatch([
+      ["agent-omp", ompSnap],
+      ["agent-devin", devinSnap],
+    ]);
+
+    const staleDevinComposer = {
+      context: "agent",
+      prompt: "",
+      agent: {
+        provider: "devin-acp",
+        model: "fusion",
+        mode: "bypass",
+        thinking: "high",
+        options: { preset: "standard" },
+        metadata: {},
+      },
+    };
+    const freshDevinComposer = {
+      context: "agent",
+      prompt: "still typing",
+      agent: {
+        provider: "devin-acp",
+        model: "fusion",
+        mode: "bypass",
+        thinking: "high",
+        options: { preset: "standard" },
+        metadata: {},
+      },
+    };
+    const freshOmpComposer = {
+      context: "agent",
+      prompt: "",
+      agent: {
+        provider: "omp",
+        model: "combo/gpt-6.3-astra",
+        mode: null,
+        thinking: "max",
+        options: {},
+        metadata: {},
+      },
+    };
+
+    const getComposers = (id: string) =>
+      id === "agent-omp" ? [freshOmpComposer] : id === "agent-devin" ? [freshDevinComposer] : [];
+
+    // Reference differs from freshDevinComposer (simulating live streaming tick), yet resolves to Devin (not OMP)
+    assert.equal(store.resolveComposerSession(staleDevinComposer, getComposers)?.conversationId, "conv-devin");
+
+    // When two Devin agents share identical config, lockedAgentId breaks the tie without leaking OMP
+    const devinSnap2 = {
+      ...makeSessionSnapshot("agent-devin-2", "conv-devin-2", 6000),
+      provider: "devin-acp",
+      providerLabel: "Devin",
+    };
+    store.trackAgent("agent-devin-2");
+    store.setSession("agent-devin-2", devinSnap2);
+    const getAmbiguousComposers = (id: string) =>
+      id === "agent-omp"
+        ? [freshOmpComposer]
+        : id === "agent-devin" || id === "agent-devin-2"
+          ? [{ ...freshDevinComposer }]
+          : [];
+
+    assert.equal(
+      store.resolveComposerSession(staleDevinComposer, getAmbiguousComposers, "agent-devin")?.conversationId,
+      "conv-devin",
+    );
+    // Without lockedAgentId and with ambiguous Devin composers, returns null instead of leaking OMP
+    assert.equal(store.resolveComposerSession(staleDevinComposer, getAmbiguousComposers, null), null);
+  });
+
+  it("never falls back to another provider's session when getComposers cannot match a composer", () => {
+    const store = new TelemetryStore();
+    const ompSnap = {
+      ...makeSessionSnapshot("agent-omp", "conv-omp", 9000),
+      provider: "omp",
+      providerLabel: "OMP",
+    };
+    store.trackAgent("agent-omp");
+    store.setSession("agent-omp", ompSnap);
+
+    const brandNewDevinComposer = {
+      context: "agent",
+      prompt: "",
+      agent: {
+        provider: "devin-acp",
+        model: "fusion",
+        mode: null,
+        thinking: null,
+        options: {},
+        metadata: {},
+      },
+    };
+
+    assert.equal(
+      store.resolveComposerSession(brandNewDevinComposer, () => []),
+      null,
+    );
+    // Even without getComposers, provider mismatch guard prevents OMP leaking into Devin
+    assert.equal(store.resolveComposerSession(brandNewDevinComposer), null);
+  });
+
+  it("prefers the last non-compactor response model in adapter snapshots", () => {
+    const snap = buildProviderTelemetrySnapshot({
+      agentId: "devin-1",
+      conversationId: "devin-conv-1",
+      provider: "devin-acp",
+      source: "cli",
+      telemetryTier: "full",
+      requestedModel: "fusion",
+      turnCount: 2,
+      stepCount: 3,
+      toolCount: 0,
+      toolTimeMs: null,
+      pricingMode: "promo",
+      generations: [
+        {
+          id: "g1",
+          timestampMs: 1000,
+          requestedModel: "fusion",
+          responseModel: "claude-opus-5-5-high",
+          inputTokens: 1000,
+          cacheReadTokens: 0,
+          outputTokens: 200,
+          thinkingTokens: 50,
+          durationMs: 2000,
+        },
+        {
+          id: "g2",
+          timestampMs: 2000,
+          requestedModel: "fusion",
+          responseModel: "compactor",
+          inputTokens: 500,
+          cacheReadTokens: 0,
+          outputTokens: 100,
+          thinkingTokens: 0,
+          durationMs: 1000,
+        },
+        {
+          id: "g3",
+          timestampMs: 3000,
+          requestedModel: "fusion",
+          responseModel: "claude-opus-5-5-high",
+          inputTokens: 1200,
+          cacheReadTokens: 400,
+          outputTokens: 300,
+          thinkingTokens: 80,
+          durationMs: 2500,
+        },
+      ],
+    });
+    assert.equal(snap.latestResponseModel, "claude-opus-5-5-high");
   });
 
   it("batches trackAgentsBatch, setSessionsBatch, setWorkspaceActiveAgentsBatch, and deleteSessionsBatch into single emits", () => {

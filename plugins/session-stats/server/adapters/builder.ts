@@ -480,8 +480,22 @@ export function buildProviderTelemetrySnapshot(data: ProviderSessionData): Sessi
   const lastGen = data.generations[data.generations.length - 1] ?? null;
   const lastRow = syntheticRows[syntheticRows.length - 1] ?? null;
   const lastPoint = recentSeries[recentSeries.length - 1] ?? null;
+  const latestPrimaryResponseModel = (() => {
+    for (let i = syntheticRows.length - 1; i >= 0; i -= 1) {
+      const rm = syntheticRows[i]?.responseModel?.trim();
+      if (rm && rm !== "Unknown" && !/^compactor$/i.test(rm)) return rm;
+    }
+    for (let i = syntheticRows.length - 1; i >= 0; i -= 1) {
+      const rm = syntheticRows[i]?.responseModel?.trim();
+      if (rm && rm !== "Unknown") return rm;
+    }
+    return "";
+  })();
   const latestResponseModel =
-    distinctResponseModels[distinctResponseModels.length - 1] || fallbackRequested || "Unknown";
+    latestPrimaryResponseModel ||
+    distinctResponseModels[distinctResponseModels.length - 1] ||
+    fallbackRequested ||
+    "Unknown";
   const requestedModel = fallbackRequested || lastRow?.model || latestResponseModel;
 
   const contextUsed =

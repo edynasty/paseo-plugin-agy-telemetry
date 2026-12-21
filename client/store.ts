@@ -10,6 +10,85 @@ const DEFAULT_SETTINGS: TelemetrySettingsValues = {
   showContextPill: false,
 };
 
+interface ComposerAgentLike {
+  readonly provider?: string | null;
+  readonly model?: string | null;
+  readonly mode?: string | null;
+  readonly thinking?: string | null;
+  readonly options?: Readonly<Record<string, unknown>> | null;
+  readonly metadata?: Readonly<Record<string, unknown>> | null;
+}
+
+interface ComposerLike {
+  readonly context?: string;
+  readonly prompt?: string;
+  readonly agent?: ComposerAgentLike | null;
+}
+
+function isComposerLike(value: unknown): value is ComposerLike {
+  return Boolean(value && typeof value === "object");
+}
+
+function extractMetadataAgentId(composer: ComposerLike | null): string | null {
+  const metadata = composer?.agent?.metadata;
+  if (!metadata || typeof metadata !== "object") return null;
+  for (const key of ["antigravity-accounts.agentId", "paseo.agentId"] as const) {
+    const raw = metadata[key];
+    if (typeof raw === "string" && raw.length > 0) return raw;
+  }
+  return null;
+}
+
+function normalizeProviderFamily(provider: string | null | undefined): string {
+  const norm = String(provider ?? "").trim().toLowerCase();
+  if (!norm) return "";
+  if (norm === "antigravity" || norm.startsWith("antigravity-") || norm === "agy") return "antigravity";
+  if (norm === "devin" || norm.startsWith("devin-") || norm.startsWith("devin_")) return "devin";
+  if (norm === "claude" || norm.startsWith("claude-") || norm.startsWith("claude_")) return "claude";
+  if (norm === "codex" || norm.startsWith("codex-") || norm.startsWith("codex_")) return "codex";
+  if (norm === "omp" || norm === "oh-my-pi") return "omp";
+  if (norm === "pi" || norm === "pi-mono") return "pi";
+  if (norm === "opencode" || norm.startsWith("opencode-")) return "opencode";
+  return norm;
+}
+
+function providersCompatible(
+  composerProvider: string | null | undefined,
+  candidateProvider: string | null | undefined,
+): boolean {
+  const left = normalizeProviderFamily(composerProvider);
+  const right = normalizeProviderFamily(candidateProvider);
+  if (!left || !right) return true;
+  return left === right;
+}
+
+function stableSerialize(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableSerialize(item)).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableSerialize(obj[k])}`).join(",")}}`;
+}
+
+function uniqueMatch(
+  entries: readonly { id: string; item: ComposerLike }[],
+  predicate: (item: ComposerLike) => boolean,
+): string | null {
+  let matchedId: string | null = null;
+  for (const entry of entries) {
+    if (!predicate(entry.item)) continue;
+    if (matchedId === null) {
+      matchedId = entry.id;
+    } else if (matchedId !== entry.id) {
+      return null;
+    }
+  }
+  return matchedId;
+}
+
 export class TelemetryStore {
   private readonly sessions = new Map<string, SessionTelemetrySnapshot | null>();
   private readonly knownAgents = new Set<string>();
@@ -105,10 +184,22 @@ export class TelemetryStore {
     this.emit();
   }
 
-  resolveComposerSession(
+  resolveComposerAgentId(
     composer: unknown,
     getComposers?: (agentId: string) => readonly unknown[],
-  ): SessionTelemetrySnapshot | null {
+    lockedAgentId?: string | null,
+  ): string | null {
+    const composerLike = isComposerLike(composer) ? composer : null;
+    if (composerLike?.context && composerLike.context !== "agent") {
+      return null;
+    }
+
+    const metaAgentId = extractMetadataAgentId(composerLike);
+    if (metaAgentId) {
+      return metaAgentId;
+    }
+
+    const composerProvider = composerLike?.agent?.provider ?? null;
     const visibleAgy = [...this.visibleAgents.keys()].filter((id) => this.knownAgents.has(id));
 
     if (getComposers) {
@@ -116,30 +207,142 @@ export class TelemetryStore {
         ...visibleAgy,
         ...[...this.knownAgents].filter((id) => !this.visibleAgents.has(id)),
       ];
+      const liveEntries: Array<{ id: string; item: ComposerLike }> = [];
       for (const id of candidates) {
         try {
           const items = getComposers(id);
-          if (items.some((item) => item === composer)) {
-            return this.sessions.get(id) ?? null;
+          for (const item of items) {
+            if (item === composer) {
+              return id;
+            }
+            if (isComposerLike(item) && (item.context == null || item.context === "agent")) {
+              liveEntries.push({ id, item });
+            }
           }
         } catch {
           /* ignore unavailable composer lookup */
         }
       }
+
+      if (composerLike?.agent) {
+        const providerEntries = composerProvider
+          ? liveEntries.filter((entry) =>
+              providersCompatible(
+                composerProvider,
+                entry.item.agent?.provider ?? this.sessions.get(entry.id)?.provider,
+              ),
+            )
+          : liveEntries;
+
+        const targetModel = composerLike.agent.model ?? null;
+        const targetMode = composerLike.agent.mode ?? null;
+        const targetThinking = composerLike.agent.thinking ?? null;
+        const targetPrompt = typeof composerLike.prompt === "string" ? composerLike.prompt : null;
+        const targetOptions = stableSerialize(composerLike.agent.options ?? null);
+        const targetMeta = stableSerialize(composerLike.agent.metadata ?? null);
+
+        const tierA = uniqueMatch(
+          providerEntries,
+          (item) =>
+            Boolean(item.agent) &&
+            (item.agent?.provider ?? null) === (composerProvider ?? null) &&
+            (item.agent?.model ?? null) === targetModel &&
+            (item.agent?.mode ?? null) === targetMode &&
+            (item.agent?.thinking ?? null) === targetThinking &&
+            (targetPrompt === null || (typeof item.prompt === "string" ? item.prompt : null) === targetPrompt) &&
+            stableSerialize(item.agent?.options ?? null) === targetOptions &&
+            stableSerialize(item.agent?.metadata ?? null) === targetMeta,
+        );
+        if (tierA) return tierA;
+
+        const tierB = uniqueMatch(
+          providerEntries,
+          (item) =>
+            Boolean(item.agent) &&
+            (item.agent?.provider ?? null) === (composerProvider ?? null) &&
+            (item.agent?.model ?? null) === targetModel &&
+            (item.agent?.mode ?? null) === targetMode &&
+            (item.agent?.thinking ?? null) === targetThinking &&
+            stableSerialize(item.agent?.options ?? null) === targetOptions &&
+            stableSerialize(item.agent?.metadata ?? null) === targetMeta,
+        );
+        if (tierB) return tierB;
+
+        const tierC = uniqueMatch(
+          providerEntries,
+          (item) =>
+            Boolean(item.agent) &&
+            (item.agent?.provider ?? null) === (composerProvider ?? null) &&
+            stableSerialize(item.agent?.options ?? null) === targetOptions &&
+            stableSerialize(item.agent?.metadata ?? null) === targetMeta,
+        );
+        if (tierC) return tierC;
+
+        if (lockedAgentId && this.knownAgents.has(lockedAgentId)) {
+          const lockedLive = liveEntries.filter((entry) => entry.id === lockedAgentId);
+          const lockedSession = this.sessions.get(lockedAgentId);
+          const liveProviderOk =
+            lockedLive.length === 0 ||
+            lockedLive.some((entry) => providersCompatible(composerProvider, entry.item.agent?.provider));
+          const sessionProviderOk = providersCompatible(composerProvider, lockedSession?.provider);
+          if (liveProviderOk && sessionProviderOk) {
+            return lockedAgentId;
+          }
+        }
+
+        if (composerProvider) {
+          const tierD = uniqueMatch(
+            providerEntries,
+            (item) =>
+              Boolean(item.agent?.provider) &&
+              providersCompatible(composerProvider, item.agent?.provider),
+          );
+          if (tierD) return tierD;
+        }
+      } else if (lockedAgentId && this.knownAgents.has(lockedAgentId)) {
+        return lockedAgentId;
+      }
+
+      return null;
+    }
+
+    if (lockedAgentId && this.knownAgents.has(lockedAgentId)) {
+      const lockedSession = this.sessions.get(lockedAgentId);
+      if (providersCompatible(composerProvider, lockedSession?.provider)) {
+        return lockedAgentId;
+      }
     }
 
     if (visibleAgy.length > 0) {
-      if (this.lastFocusedAgentId && visibleAgy.includes(this.lastFocusedAgentId)) {
-        return this.sessions.get(this.lastFocusedAgentId) ?? null;
+      const compatibleVisible = composerProvider
+        ? visibleAgy.filter((id) => providersCompatible(composerProvider, this.sessions.get(id)?.provider))
+        : visibleAgy;
+      if (this.lastFocusedAgentId && compatibleVisible.includes(this.lastFocusedAgentId)) {
+        return this.lastFocusedAgentId;
       }
-      return this.sessions.get(visibleAgy[visibleAgy.length - 1]) ?? null;
+      return compatibleVisible[compatibleVisible.length - 1] ?? null;
     }
 
     if (this.visibleAgents.size > 0) {
       return null;
     }
 
-    return this.getLastFocusedSession();
+    const fallback = this.getLastFocusedSession();
+    if (!fallback) return null;
+    if (composerProvider && !providersCompatible(composerProvider, fallback.provider)) {
+      return null;
+    }
+    return fallback.agentId;
+  }
+
+  resolveComposerSession(
+    composer: unknown,
+    getComposers?: (agentId: string) => readonly unknown[],
+    lockedAgentId?: string | null,
+  ): SessionTelemetrySnapshot | null {
+    const agentId = this.resolveComposerAgentId(composer, getComposers, lockedAgentId);
+    if (!agentId) return null;
+    return this.sessions.get(agentId) ?? null;
   }
 
   getLastFocusedSession(): SessionTelemetrySnapshot | null {
