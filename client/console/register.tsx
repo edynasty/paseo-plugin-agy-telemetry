@@ -146,6 +146,11 @@ export function registerAntigravityConsoleClient(client: PluginClientContext): R
   }
   function AccountComposerItem(props: PluginComposerItemProps) {
     observationProxy.useNotifications();
+    const external = useSyncExternalStore(
+      externalConsoleStore.subscribe,
+      externalConsoleStore.getSnapshot,
+    );
+    if (external.active) return null;
     return (
       <AccountsClientContext.Provider value={client}>
         <ObservationContext.Provider value={observationProxy}>
@@ -154,6 +159,10 @@ export function registerAntigravityConsoleClient(client: PluginClientContext): R
       </AccountsClientContext.Provider>
     );
   }
+  const removeAccountComposerItem = client.addComposerItem({
+    id: "account",
+    Component: AccountComposerItem,
+  });
   function SubagentsWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
     const { t } = useTranslation(messages);
     const byWorkspace = useSyncExternalStore(
@@ -276,7 +285,6 @@ export function registerAntigravityConsoleClient(client: PluginClientContext): R
         context: "agent",
         onSelect: ({ openPanel }) => openPanel(ARTIFACTS_PANEL_ID),
       }),
-      client.addComposerItem({ id: "account", Component: AccountComposerItem }),
       client.addAttachmentSource(artifactsAttachmentSource),
       client.addTimelineRenderer({
         kind: FALLBACK_TIMELINE_KIND,
@@ -382,6 +390,11 @@ export function registerAntigravityConsoleClient(client: PluginClientContext): R
         retryTimer = null;
       }
       stopRevisionWatch();
+      try {
+        removeAccountComposerItem();
+      } catch {
+        // ignore teardown races
+      }
       unmountExclusiveUi();
       externalConsoleStore.reset();
       unregisterAccountsClient();

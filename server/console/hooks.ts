@@ -1472,6 +1472,7 @@ export class AgentIdStamper {
   private started = false;
   private completed = false;
   private disposed = false;
+  private readonly stamped = new Set<string>();
 
   constructor(private readonly pending: PendingSwitches) {}
 
@@ -1482,14 +1483,29 @@ export class AgentIdStamper {
     if (this.disposed || this.pending.disposed) return;
     if (!snapshot || snapshot.agent.archivedAt || !isAntigravityProvider(snapshot.agent.provider)) return;
     if (skipClosed && snapshot.agent.status === "closed") return;
-    if (snapshot.agent.metadata?.[AGENT_ID_METADATA_KEY] === agentId) return;
+    if (snapshot.agent.metadata?.[AGENT_ID_METADATA_KEY] === agentId) {
+      this.stamped.add(agentId);
+      return;
+    }
     await handle.setMetadata({ [AGENT_ID_METADATA_KEY]: agentId });
+    this.stamped.add(agentId);
   }
 
   stampOne(paseo: PaseoApi, agentId: string, metadata?: Metadata): void {
     if (this.disposed || this.pending.disposed) return;
-    if (metadata?.[AGENT_ID_METADATA_KEY] === agentId) return;
+    if (metadata?.[AGENT_ID_METADATA_KEY] === agentId) {
+      this.stamped.add(agentId);
+      return;
+    }
     void this.pending.metadata.run(agentId, () => this.writeIfNeeded(paseo, agentId, false)).catch(() => undefined);
+  }
+
+  stampBatch(paseo: PaseoApi, agentIds: readonly string[]): void {
+    if (this.disposed || this.pending.disposed) return;
+    for (const agentId of agentIds) {
+      if (!agentId || this.stamped.has(agentId)) continue;
+      void this.pending.metadata.run(agentId, () => this.writeIfNeeded(paseo, agentId, false)).catch(() => undefined);
+    }
   }
 
   stampAllLiveOnce(paseo: PaseoApi): void {
@@ -2085,7 +2101,10 @@ export function registerHooks(
     return account;
   }
   removers.push(server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
-    if (isAntigravityProvider(agent.provider)) await recordTurn(paseo, agent, turnId, true);
+    if (isAntigravityProvider(agent.provider)) {
+      stamper.stampOne(paseo, agent.id, agent.metadata);
+      await recordTurn(paseo, agent, turnId, true);
+    }
   }));
 
   // A finished turn used quota: capture turn-boundary account & open intent synchronously, then

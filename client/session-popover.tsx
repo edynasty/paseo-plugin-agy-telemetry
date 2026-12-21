@@ -955,11 +955,12 @@ export function resolveComposerSessionSnapshot(
   );
 }
 
-export function useComposerSessionSnapshot(
-  client: PluginClientContext,
+export function useResolvedComposerAgentId(
+  client: PluginClientContext | null,
   composer: ReturnType<typeof useComposer>,
   enabled = true,
-): SessionTelemetrySnapshot | null {
+): string | null {
+  useSyncExternalStore(telemetryStore.subscribe, telemetryStore.snapshot);
   const lockedAgentIdRef = useRef<string | null>(null);
   const lockedProviderRef = useRef<string | null>(null);
 
@@ -977,6 +978,17 @@ export function useComposerSessionSnapshot(
     lockedProviderRef.current = null;
   }
 
+  const rawMetaId = composer.agent.metadata[AGENT_ID_METADATA_KEY];
+  if (typeof rawMetaId === "string" && rawMetaId.length > 0) {
+    lockedAgentIdRef.current = rawMetaId;
+    lockedProviderRef.current = provider;
+    return rawMetaId;
+  }
+
+  if (!client) {
+    return lockedAgentIdRef.current;
+  }
+
   const resolvedId = telemetryStore.resolveComposerAgentId(
     composer,
     (id) => client.composers({ agentId: id }),
@@ -985,9 +997,19 @@ export function useComposerSessionSnapshot(
   if (resolvedId) {
     lockedAgentIdRef.current = resolvedId;
     lockedProviderRef.current = provider;
-    return telemetryStore.getSession(resolvedId) ?? null;
+    return resolvedId;
   }
   return null;
+}
+
+export function useComposerSessionSnapshot(
+  client: PluginClientContext,
+  composer: ReturnType<typeof useComposer>,
+  enabled = true,
+): SessionTelemetrySnapshot | null {
+  const resolvedId = useResolvedComposerAgentId(client, composer, enabled);
+  if (!resolvedId) return null;
+  return telemetryStore.getSession(resolvedId) ?? null;
 }
 
 export interface SessionStatsBottomTriggerProps extends PluginComposerItemProps {

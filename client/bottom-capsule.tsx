@@ -5,10 +5,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { useSyncExternalStore } from "react";
 import { View } from "react-native";
-import {
-  AGENT_ID_METADATA_KEY,
-  isAntigravityProvider,
-} from "../shared/console/contracts";
+import { isAntigravityProvider } from "../shared/console/contracts";
 import { formatSpeedTriggerLabel } from "../shared/format";
 import { useAutoCompact } from "./auto-compact-query";
 import type { AgentObservation } from "./console/agents";
@@ -20,7 +17,7 @@ import { tint } from "./console/theme";
 import { AccountsClientContext, useAccounts } from "./console/useAccounts";
 import {
   SessionStatsBottomTrigger,
-  useComposerSessionSnapshot,
+  useResolvedComposerAgentId,
 } from "./session-popover";
 import { telemetryStore } from "./store";
 
@@ -39,19 +36,20 @@ function UnifiedBottomCapsuleInner(
   );
   const externalConsoleActive = Boolean(accountsData?.externalConsole?.active) || external.active;
 
-  const rawAgentId = composer.context === "agent" ? composer.agent.metadata[AGENT_ID_METADATA_KEY] : null;
-  const agentId = typeof rawAgentId === "string" && rawAgentId.length > 0 ? rawAgentId : null;
+  const agentId = useResolvedComposerAgentId(client, composer, composer.context === "agent");
   const isAgyAgent =
     composer.context === "agent" &&
     isAntigravityProvider(composer.agent.provider) &&
     Boolean(agentId);
   const autoCompact = useAutoCompact(isAgyAgent);
   const settings = telemetryStore.getSettings();
-  const snap = useComposerSessionSnapshot(
-    client,
-    composer,
-    composer.context === "agent" && settings.showSpeedPill && settings.speedPillPlacement === "composer",
-  );
+  const snap =
+    composer.context === "agent" &&
+    settings.showSpeedPill &&
+    settings.speedPillPlacement === "composer" &&
+    agentId
+      ? telemetryStore.getSession(agentId) ?? null
+      : null;
 
   if (composer.context !== "agent") {
     return null;
@@ -91,7 +89,12 @@ function UnifiedBottomCapsuleInner(
           overflow: "hidden",
         }}
       >
-        <AgentContextItem {...props} splitPosition="left" compactOnly={externalConsoleActive} />
+        <AgentContextItem
+          {...props}
+          splitPosition="left"
+          compactOnly={externalConsoleActive}
+          resolvedAgentId={agentId}
+        />
         <View
           style={{
             width: 1,
@@ -105,7 +108,14 @@ function UnifiedBottomCapsuleInner(
   }
 
   if (showLeft) {
-    return <AgentContextItem {...props} splitPosition="solo" compactOnly={externalConsoleActive} />;
+    return (
+      <AgentContextItem
+        {...props}
+        splitPosition="solo"
+        compactOnly={externalConsoleActive}
+        resolvedAgentId={agentId}
+      />
+    );
   }
 
   return <SessionStatsBottomTrigger {...props} client={client} splitPosition="solo" snapshot={snap} />;

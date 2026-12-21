@@ -21,6 +21,7 @@ interface AgentRow {
 interface ObservedAgent {
   id: string;
   workspaceId: string | null;
+  provider: string;
   running: boolean;
 }
 
@@ -346,9 +347,9 @@ export function observeAgents(
       contextPills.delete(row.id);
       contextSigs.delete(row.id);
     }
-    const member: ObservedAgent = { id: row.id, workspaceId, running };
+    const member: ObservedAgent = { id: row.id, workspaceId, provider: row.provider, running };
     agents.set(row.id, member);
-    const needsPoll = !prev || prev.running !== running;
+    const needsPoll = !prev || prev.running !== running || prev.provider !== row.provider;
     if (needsPoll) lastPolledAt.delete(row.id);
     return { added: !prev, removed: false, needsPoll };
   }

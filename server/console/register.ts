@@ -545,13 +545,19 @@ export function registerAntigravityConsoleServer(server: PluginServerContext): (
   });
 
   server.handle(contextUsageRpc, async ({ agentIds }, { paseo }) => {
-    if (!externalConsole.isActive()) stamper.stampAllLiveOnce(paseo);
+    if (!externalConsole.isActive()) {
+      stamper.stampAllLiveOnce(paseo);
+      stamper.stampBatch(paseo, agentIds);
+    }
     await ready;
     return context.usage(paseo, agentIds, pricing.snapshot());
   });
 
   server.handle(agentTelemetryRpc, async ({ agentId }, { paseo }) => {
-    if (!externalConsole.isActive()) stamper.stampAllLiveOnce(paseo);
+    if (!externalConsole.isActive()) {
+      stamper.stampAllLiveOnce(paseo);
+      stamper.stampOne(paseo, agentId);
+    }
     await ready;
     return context.telemetry(paseo, agentId, pricing.snapshot(), (conversationId) =>
       stats.subagentTotals(conversationId, pricing.snapshot()),

@@ -6,6 +6,7 @@ import { afterEach, describe, it } from "node:test";
 import ts from "typescript";
 import { initialAccountFilter, updateAccountFilter } from "../client/console/statsFilters";
 import { stripSystemMessageNoise } from "../client/console/subagentNoise";
+import { TelemetryStore } from "../client/store";
 import {
   UNIFIED_SCREEN_ID,
   UNIFIED_SETTINGS_ID,
@@ -23,12 +24,15 @@ import {
 } from "../shared/auto-compact";
 import { resolveActiveRate } from "../shared/pricing";
 import {
+  AGENT_ID_METADATA_KEY,
   OMP_ULTRA_BUCKET_ID,
   OMP_ULTRA_GROUP_NAME,
   groupForPool,
+  isAntigravityProvider,
   ultraMonthlyGroup,
   type QuotaGroup,
 } from "../shared/console/contracts";
+import { AgentIdStamper, PendingSwitches } from "../server/console/hooks";
 import {
   getInstalledHookScriptPath,
   installAutoCompactHook,
@@ -761,5 +765,88 @@ describe("antigravity-console integration", () => {
       if (prevPaseo === undefined) delete process.env.PASEO_HOME;
       else process.env.PASEO_HOME = prevPaseo;
     }
+  });
+
+  it("normalizes Antigravity provider strings and resolves/stamps unstamped switched AGY agents", async () => {
+    assert.equal(isAntigravityProvider("antigravity"), true);
+    assert.equal(isAntigravityProvider("antigravity/gemini-4-neon"), true);
+    assert.equal(isAntigravityProvider("Antigravity"), true);
+    assert.equal(isAntigravityProvider("agy"), true);
+    assert.equal(isAntigravityProvider("antigravity-acp"), true);
+    assert.equal(isAntigravityProvider("devin-acp"), false);
+    assert.equal(isAntigravityProvider("omp"), false);
+    assert.equal(isAntigravityProvider(null), false);
+
+    // Switched AGY agent has empty metadata (no antigravity-accounts.agentId yet), yet resolves cleanly
+    const store = new TelemetryStore();
+    store.trackAgentsBatch(["switched-agy-1", "other-devin-1"]);
+    const switchedComposer = {
+      context: "agent",
+      prompt: "",
+      agent: {
+        provider: "antigravity",
+        model: "claude-opus-5-5",
+        mode: "full-access",
+        thinking: "high",
+        options: {},
+        metadata: {},
+      },
+    };
+    const devinComposer = {
+      context: "agent",
+      prompt: "",
+      agent: {
+        provider: "devin-acp",
+        model: "fusion",
+        mode: "bypass",
+        thinking: "high",
+        options: {},
+        metadata: {},
+      },
+    };
+    const resolvedId = store.resolveComposerAgentId(switchedComposer, (id) =>
+      id === "switched-agy-1" ? [{ ...switchedComposer }] : id === "other-devin-1" ? [devinComposer] : [],
+    );
+    assert.equal(resolvedId, "switched-agy-1");
+
+    // AgentIdStamper.stampBatch backfills unstamped AGY agents once and skips already-stamped agents
+    const pending = new PendingSwitches();
+    const stamper = new AgentIdStamper(pending);
+    const writes: Array<{ id: string; metadata: Record<string, unknown> }> = [];
+    const refreshed: string[] = [];
+    const agentState: Record<string, { provider: string; status: string; metadata: Record<string, unknown> }> = {
+      "switched-agy-1": { provider: "antigravity", status: "idle", metadata: {} },
+      "other-devin-1": { provider: "devin-acp", status: "idle", metadata: {} },
+    };
+    const fakePaseo = {
+      agents: {
+        ref(id: string) {
+          return {
+            async refresh() {
+              refreshed.push(id);
+              const entry = agentState[id];
+              return entry ? { agent: { id, archivedAt: null, ...entry } } : null;
+            },
+            async setMetadata(patch: Record<string, unknown>) {
+              writes.push({ id, metadata: patch });
+              agentState[id]!.metadata = { ...agentState[id]!.metadata, ...patch };
+            },
+          };
+        },
+      },
+    };
+
+    stamper.stampBatch(fakePaseo as never, ["switched-agy-1", "other-devin-1"]);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.deepEqual(writes, [{ id: "switched-agy-1", metadata: { [AGENT_ID_METADATA_KEY]: "switched-agy-1" } }]);
+
+    // Second batch call should skip already-stamped switched-agy-1
+    const refreshesBefore = refreshed.length;
+    stamper.stampBatch(fakePaseo as never, ["switched-agy-1"]);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(refreshed.length, refreshesBefore);
+
+    stamper.dispose();
+    pending.dispose();
   });
 });

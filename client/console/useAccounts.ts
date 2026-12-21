@@ -25,6 +25,14 @@ export function registerAccountsClient(client: PluginClientContext): () => void 
   };
 }
 
+export function getActiveAccountsClient(): PluginClientContext | null {
+  return activeAccountsClient;
+}
+
+export function useAccountsClient(): PluginClientContext | null {
+  return useContext(AccountsClientContext) ?? activeAccountsClient;
+}
+
 interface SharedWatch {
   refs: number;
   observed: number;
@@ -36,6 +44,25 @@ interface SharedWatch {
 
 const sharedByClient = new WeakMap<PluginClientContext, SharedWatch>();
 const sharedCachesByClient = new WeakMap<PluginClientContext, Set<QueryClient>>();
+const cachedAccountsByClient = new WeakMap<PluginClientContext, AccountsState>();
+
+export function getCachedAccountsState(client: PluginClientContext | null): AccountsState | undefined {
+  return client ? cachedAccountsByClient.get(client) : undefined;
+}
+
+export function publishAccountsState(client: PluginClientContext | null, state: AccountsState): void {
+  if (!client) return;
+  const existing = cachedAccountsByClient.get(client);
+  if (existing && existing.revision > state.revision) return;
+  cachedAccountsByClient.set(client, state);
+  const caches = sharedCachesByClient.get(client);
+  if (!caches) return;
+  for (const queryClient of caches) {
+    queryClient.setQueryData<AccountsState>(key, (previous) =>
+      previous && previous.revision > state.revision ? previous : state,
+    );
+  }
+}
 
 function acquireSharedWatch(client: PluginClientContext, cache?: QueryClient): SharedWatch {
   if (cache) {
@@ -200,8 +227,15 @@ export function useAccounts() {
 
   const query = useQuery({
     queryKey: key,
-    queryFn: () => list({}),
+    queryFn: async () => {
+      const next = await list({});
+      publishAccountsState(client, next);
+      return next;
+    },
+    initialData: () => getCachedAccountsState(client),
     staleTime: Infinity,
+    retry: 4,
+    retryDelay: (attempt) => Math.min(5000, 800 * Math.pow(2, attempt)),
     structuralSharing(old: unknown, next: unknown) {
       const previous = old as AccountsState | undefined;
       return previous && previous.revision > (next as AccountsState).revision ? previous : next;
@@ -216,10 +250,20 @@ export function useAccounts() {
     const onState = () => {
       observed.current = Math.max(observed.current, shared.observed);
       setWatch(shared.state);
+      if (shared.state.status === "live" && !cache.getQueryData<AccountsState>(key)) {
+        void cache.invalidateQueries({ queryKey: key });
+      }
     };
     shared.listeners.add(onState);
     const current = cache.getQueryData<AccountsState>(key);
-    if (current && current.revision < shared.observed) {
+    if (!current) {
+      const cached = getCachedAccountsState(client);
+      if (cached) {
+        cache.setQueryData<AccountsState>(key, cached);
+      } else if (shared.state.status === "live") {
+        void cache.invalidateQueries({ queryKey: key });
+      }
+    } else if (current.revision < shared.observed) {
       void cache.invalidateQueries({ queryKey: key });
     }
     return () => {
@@ -227,6 +271,15 @@ export function useAccounts() {
       releaseSharedWatch(client, shared);
     };
   }, [client, cache]);
+
+  // Recover automatically if the initial accounts RPC timed out while the daemon was busy.
+  useEffect(() => {
+    if (!query.isError || query.data) return;
+    const timer = setTimeout(() => {
+      void query.refetch();
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [query.isError, query.data, query.refetch]);
 
   // An event can arrive before the very first list request resolves.
   useEffect(() => {
@@ -239,11 +292,12 @@ export function useAccounts() {
   // Guard against out-of-order RPC responses overwriting a newer revision in the cache.
   const accept = useCallback(
     (state: AccountsState) => {
+      publishAccountsState(client, state);
       cache.setQueryData<AccountsState>(key, (previous) =>
         previous && previous.revision > state.revision ? previous : state,
       );
     },
-    [cache],
+    [cache, client],
   );
   return { ...query, watch, accept };
 }

@@ -19,13 +19,14 @@ import {
   isAntigravityProvider,
 } from "../../../shared/console/contracts";
 import { useAutoCompact } from "../../auto-compact-query";
+import { useResolvedComposerAgentId } from "../../session-popover";
 import { resolveConsoleTheme } from "../consoleThemes";
 import { contextStore } from "../context";
 import { errorMessage, messages } from "../messages";
 import { integer, percent, relative, tokens, upper } from "../format";
 import { font, radius, space, tabular, tint, toneColor } from "../theme";
 import { Badge, Bar, Callout } from "../ui";
-import { useAccounts } from "../useAccounts";
+import { useAccounts, useAccountsClient } from "../useAccounts";
 import { BottomPopover } from "./BottomPopover";
 import { useObservation } from "./ObservationContext";
 import {
@@ -40,6 +41,8 @@ export interface AgentContextItemProps extends PluginComposerItemProps {
   splitPosition?: "left" | "solo";
   /** When external antigravity-accounts renders the context bar, only show Auto-Compact threshold. */
   compactOnly?: boolean;
+  /** Pre-resolved agent id (supports switched/unstamped Antigravity agents without waiting for metadata). */
+  resolvedAgentId?: string | null;
 }
 
 export function AgentContextItem({
@@ -47,15 +50,23 @@ export function AgentContextItem({
   layout,
   splitPosition = "solo",
   compactOnly = false,
+  resolvedAgentId,
 }: AgentContextItemProps) {
   const { colors } = theme;
   const composer = useComposer();
+  const client = useAccountsClient();
   const { data } = useAccounts();
   const { t, locale } = useTranslation(messages);
   const toast = useToast();
   const observation = useObservation();
+  const fallbackAgentId = useResolvedComposerAgentId(
+    client,
+    composer,
+    resolvedAgentId === undefined && composer.context === "agent" && isAntigravityProvider(composer.agent.provider),
+  );
   const rawAgentId = composer.agent.metadata[AGENT_ID_METADATA_KEY];
-  const agentId = typeof rawAgentId === "string" && rawAgentId.length > 0 ? rawAgentId : null;
+  const metaAgentId = typeof rawAgentId === "string" && rawAgentId.length > 0 ? rawAgentId : null;
+  const agentId = resolvedAgentId ?? metaAgentId ?? fallbackAgentId;
   const isAgyAgent =
     composer.context === "agent" &&
     isAntigravityProvider(composer.agent.provider) &&

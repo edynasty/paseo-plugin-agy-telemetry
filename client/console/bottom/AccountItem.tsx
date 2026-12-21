@@ -15,12 +15,13 @@ import {
   pendingAccountIdFromMetadata,
   type AccountSummary,
 } from "../../../shared/console/contracts";
+import { useResolvedComposerAgentId } from "../../session-popover";
 import { displayLabel, shortPlan } from "../labels";
 import { messages } from "../messages";
 import { accountSupportsModel, activeCooldownForModel, compactQuotaSummary, tightestQuotaPercent } from "../quota";
 import { font, radius, space, tabular, tint } from "../theme";
 import { Divider } from "../ui";
-import { useAccounts } from "../useAccounts";
+import { useAccounts, useAccountsClient } from "../useAccounts";
 import { BottomPopover } from "./BottomPopover";
 import { useObservation } from "./ObservationContext";
 import { closePopover, usePopoverOpen } from "./popoverState";
@@ -30,11 +31,14 @@ const noopSubscribe = () => () => undefined;
 export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
   const { colors } = theme;
   const composer = useComposer();
+  const client = useAccountsClient();
   const { data } = useAccounts();
   const { t, locale } = useTranslation(messages);
   const observation = useObservation();
+  const isAgyComposer = composer.context === "agent" && isAntigravityProvider(composer.agent.provider);
+  const resolvedAgentId = useResolvedComposerAgentId(client, composer, isAgyComposer);
   const rawAgentId = composer.agent.metadata[AGENT_ID_METADATA_KEY];
-  const agentId = typeof rawAgentId === "string" && rawAgentId.length > 0 ? rawAgentId : null;
+  const agentId = (typeof rawAgentId === "string" && rawAgentId.length > 0 ? rawAgentId : null) ?? resolvedAgentId;
   const agentSnap = useAgent(agentId ?? "", (agent) => ({ status: agent.status, model: agent.model }));
   const scheduledLocal = useSyncExternalStore(
     observation ? observation.subscribe : noopSubscribe,

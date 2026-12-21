@@ -82,10 +82,11 @@ export const UNATTRIBUTED_ACCOUNT_ID = "unattributed";
 /** Virtual default choice that lets the plugin pick the best eligible account per new agent. */
 export const AUTO_ACCOUNT_ID = "auto";
 
-/** True when a provider string (`antigravity` or `antigravity/<model>`) is Antigravity. */
+/** True when a provider string (`antigravity`, `antigravity/<model>`, `agy`) is Antigravity. */
 export function isAntigravityProvider(provider: string | null | undefined): boolean {
   if (!provider) return false;
-  return provider.split("/")[0] === ANTIGRAVITY_PROVIDER_ID;
+  const head = provider.trim().toLowerCase().split("/")[0] ?? "";
+  return head === ANTIGRAVITY_PROVIDER_ID || head === "agy" || head.startsWith(`${ANTIGRAVITY_PROVIDER_ID}-`);
 }
 
 /**

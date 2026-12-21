@@ -30,7 +30,7 @@ import { displayLabel } from "./labels";
 import { errorMessage, messages } from "./messages";
 import { compactQuotaSummary } from "./quota";
 import { TasksPopover, countSteps, tasksStore } from "./tools";
-import { subscribeAccountRevisions } from "./useAccounts";
+import { publishAccountsState, subscribeAccountRevisions } from "./useAccounts";
 
 type AgentRow = {
   id: string;
@@ -450,6 +450,7 @@ export function observeAgents(
   function applyAccounts(next: AccountsState) {
     if (lifetime.signal.aborted || (accounts && accounts.revision > next.revision)) return;
     accounts = next;
+    publishAccountsState(client, next);
     let switchesChanged = false;
     for (const [agentId, targetId] of scheduledSwitches.entries()) {
       const target = next.accounts.find((entry) => entry.id === targetId);
