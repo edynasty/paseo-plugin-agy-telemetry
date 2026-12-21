@@ -737,20 +737,42 @@ export function createSessionStatsComposerItem(
         icon={<Icon name="Activity" size={16} color={colors.accent} />}
         accessibilityLabel={title}
         closeLabel="关闭"
+        containerStyle={compactSheet ? { width: "100%", marginTop: 4 } : undefined}
+        triggerStyle={
+          compactSheet
+            ? ({ open: isOpen, pressed }) => ({
+                width: "100%",
+                minHeight: 44,
+                paddingVertical: 10,
+                paddingHorizontal: 14,
+                gap: 8,
+                borderRadius: 12,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: isOpen
+                  ? withAlpha(colors.foreground, 0.08)
+                  : pressed
+                    ? withAlpha(colors.foreground, 0.06)
+                    : withAlpha(colors.foreground, 0.03),
+              })
+            : undefined
+        }
         trigger={() => (
           <>
-            <Icon name="Activity" size={14} color={colors.accent} />
+            <Icon name="Activity" size={compactSheet ? 15 : 14} color={colors.accent} />
             <Text
               numberOfLines={1}
               style={{
-                fontSize: 12,
+                fontSize: compactSheet ? 13 : 12,
                 fontWeight: "500",
                 color: colors.foreground,
+                ...(compactSheet ? { flex: 1 } : {}),
                 ...TABULAR_NUMS,
               }}
             >
               {label}
             </Text>
+            {compactSheet ? <Icon name="ChevronRight" size={15} color={colors.foregroundMuted} /> : null}
           </>
         )}
       >

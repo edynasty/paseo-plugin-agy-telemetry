@@ -28,6 +28,7 @@ import { font, radius, space, tabular, tint, toneColor } from "../theme";
 import { Badge, Bar, Callout } from "../ui";
 import { useAccounts, useAccountsClient } from "../useAccounts";
 import { BottomPopover } from "./BottomPopover";
+import { isSheetLayout } from "./geometry";
 import { useObservation } from "./ObservationContext";
 import {
   contextCategoryKey,
@@ -217,8 +218,30 @@ export function AgentContextItem({
     }
   };
 
-  const splitTriggerOverrides =
-    splitPosition === "left"
+  const compactSheet = isSheetLayout(layout);
+  const splitTriggerOverrides = compactSheet
+    ? splitPosition === "left"
+      ? {
+          width: "100%",
+          minHeight: 44,
+          paddingVertical: 10,
+          paddingHorizontal: 12,
+          justifyContent: "center" as const,
+          gap: 6,
+          borderRadius: 0,
+        }
+      : {
+          width: "100%",
+          minHeight: 44,
+          paddingVertical: 10,
+          paddingHorizontal: 14,
+          gap: 8,
+          borderRadius: radius.lg,
+          borderWidth: 1,
+          borderColor: colors.border,
+          backgroundColor: tint(colors.foreground, 0.03),
+        }
+    : splitPosition === "left"
       ? {
           height: 24,
           paddingVertical: 0,
@@ -251,8 +274,18 @@ export function AgentContextItem({
       }
       accessibilityLabel={t("bottom.context.title")}
       closeLabel={t("dialog.close")}
-      triggerStyle={({ open: isOpen }) => ({
+      containerStyle={
+        compactSheet
+          ? splitPosition === "left"
+            ? { flex: 1, minWidth: 0 }
+            : { width: "100%", marginTop: 4 }
+          : undefined
+      }
+      triggerStyle={({ open: isOpen, pressed }) => ({
         ...splitTriggerOverrides,
+        ...(compactSheet && splitPosition === "solo" && (isOpen || pressed)
+          ? { backgroundColor: tint(colors.foreground, isOpen ? 0.08 : 0.06) }
+          : {}),
         ...(triggerStatus?.nearCompaction
           ? {
               backgroundColor: tint(
@@ -266,7 +299,7 @@ export function AgentContextItem({
         <>
           <Icon
             name="Gauge"
-            size={13}
+            size={compactSheet ? 15 : 13}
             color={triggerToneColor ?? colors.foregroundMuted}
           />
           {!compactOnly && triggerStatus ? (
@@ -274,8 +307,8 @@ export function AgentContextItem({
               <Text
                 numberOfLines={1}
                 style={{
-                  fontSize: 12,
-                  lineHeight: 16,
+                  fontSize: compactSheet ? 13 : 12,
+                  lineHeight: compactSheet ? 18 : 16,
                   ...tabular,
                   fontWeight: triggerStatus.nearCompaction ? "600" : "500",
                   color: triggerToneColor ?? colors.foreground,
@@ -287,8 +320,8 @@ export function AgentContextItem({
                 <Text
                   numberOfLines={1}
                   style={{
-                    fontSize: 12,
-                    lineHeight: 16,
+                    fontSize: compactSheet ? 13 : 12,
+                    lineHeight: compactSheet ? 18 : 16,
                     ...tabular,
                     fontWeight: triggerStatus.nearCompaction ? "600" : "400",
                     color: triggerToneColor ?? colors.foregroundMuted,
@@ -323,8 +356,8 @@ export function AgentContextItem({
             <Text
               numberOfLines={1}
               style={{
-                fontSize: 12,
-                lineHeight: 16,
+                fontSize: compactSheet ? 13 : 12,
+                lineHeight: compactSheet ? 18 : 16,
                 ...tabular,
                 fontWeight: "500",
                 color: acConfig?.enabled ? colors.foreground : colors.foregroundMuted,
@@ -333,6 +366,11 @@ export function AgentContextItem({
               {acConfig?.enabled && thresholdLabel ? thresholdLabel : "压缩已关"}
             </Text>
           )}
+          {compactSheet && splitPosition === "solo" ? (
+            <View style={{ flex: 1, alignItems: "flex-end" }}>
+              <Icon name="ChevronRight" size={15} color={colors.foregroundMuted} />
+            </View>
+          ) : null}
         </>
       )}
       header={

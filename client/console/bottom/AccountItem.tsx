@@ -23,6 +23,7 @@ import { font, radius, space, tabular, tint } from "../theme";
 import { Divider } from "../ui";
 import { useAccounts, useAccountsClient } from "../useAccounts";
 import { BottomPopover } from "./BottomPopover";
+import { isSheetLayout } from "./geometry";
 import { useObservation } from "./ObservationContext";
 import { closePopover, usePopoverOpen } from "./popoverState";
 
@@ -91,6 +92,7 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
     closePopover(popoverKey);
     void observation?.switchTo(agentId, account, when);
   };
+  const compactSheet = isSheetLayout(layout);
 
   return (
     <BottomPopover
@@ -108,31 +110,100 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
       }
       accessibilityLabel={healthy ? [t("pill"), label, fullQuota].filter(Boolean).join(", ") : t("pillSignedOut")}
       closeLabel={t("dialog.close")}
-      trigger={() => (
-        <>
-          <Icon
-            name={healthy ? "UserRound" : "UserX"}
-            size={14}
-            color={healthy ? colors.foregroundMuted : colors.statusDanger}
-          />
-          <Text
-            numberOfLines={1}
-            style={{
-              ...font.small,
-              color: healthy ? colors.foreground : colors.statusDanger,
-              flexShrink: 1,
-            }}
-          >
-            {label}
-          </Text>
-          {buttonQuota ? (
-            <Text numberOfLines={1} style={{ ...font.small, ...tabular, color: colors.foregroundMuted }}>
-              {buttonQuota}
+      containerStyle={compactSheet ? { width: "100%", marginTop: 4 } : undefined}
+      triggerStyle={
+        compactSheet
+          ? ({ open: isOpen, pressed }) => ({
+              width: "100%",
+              minHeight: 46,
+              paddingHorizontal: 14,
+              paddingVertical: 11,
+              gap: 10,
+              borderRadius: radius.lg,
+              borderWidth: 1,
+              borderColor: !healthy
+                ? tint(colors.statusDanger, 0.38)
+                : isOpen
+                  ? tint(colors.accent, 0.45)
+                  : colors.border,
+              backgroundColor: isOpen
+                ? tint(colors.foreground, 0.08)
+                : pressed
+                  ? tint(colors.foreground, 0.06)
+                  : tint(colors.foreground, 0.03),
+            })
+          : undefined
+      }
+      trigger={() =>
+        compactSheet ? (
+          <>
+            <Icon
+              name={healthy ? "UserRound" : "UserX"}
+              size={16}
+              color={healthy ? colors.foregroundMuted : colors.statusDanger}
+            />
+            <Text
+              numberOfLines={1}
+              style={{
+                ...font.body,
+                fontWeight: "500",
+                color: healthy ? colors.foreground : colors.statusDanger,
+                flex: 1,
+                minWidth: 0,
+              }}
+            >
+              {label}
             </Text>
-          ) : null}
-          <Icon name="ChevronDown" size={12} color={colors.foregroundMuted} />
-        </>
-      )}
+            {buttonQuota ? (
+              <View
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 2,
+                  borderRadius: 999,
+                  backgroundColor: tint(colors.foreground, 0.07),
+                }}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    ...font.caption,
+                    ...tabular,
+                    fontWeight: "600",
+                    color: colors.foregroundMuted,
+                  }}
+                >
+                  {buttonQuota}
+                </Text>
+              </View>
+            ) : null}
+            <Icon name="ChevronRight" size={15} color={colors.foregroundMuted} />
+          </>
+        ) : (
+          <>
+            <Icon
+              name={healthy ? "UserRound" : "UserX"}
+              size={14}
+              color={healthy ? colors.foregroundMuted : colors.statusDanger}
+            />
+            <Text
+              numberOfLines={1}
+              style={{
+                ...font.small,
+                color: healthy ? colors.foreground : colors.statusDanger,
+                flexShrink: 1,
+              }}
+            >
+              {label}
+            </Text>
+            {buttonQuota ? (
+              <Text numberOfLines={1} style={{ ...font.small, ...tabular, color: colors.foregroundMuted }}>
+                {buttonQuota}
+              </Text>
+            ) : null}
+            <Icon name="ChevronDown" size={12} color={colors.foregroundMuted} />
+          </>
+        )
+      }
       footer={
         <Pressable
           accessibilityRole="button"

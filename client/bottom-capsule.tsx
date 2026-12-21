@@ -10,6 +10,7 @@ import { formatSpeedTriggerLabel } from "../shared/format";
 import { useAutoCompact } from "./auto-compact-query";
 import type { AgentObservation } from "./console/agents";
 import { AgentContextItem } from "./console/bottom/ContextItem";
+import { isSheetLayout } from "./console/bottom/geometry";
 import { ObservationContext } from "./console/bottom/ObservationContext";
 import { contextStore } from "./console/context";
 import { externalConsoleStore } from "./console/externalConsole";
@@ -24,8 +25,9 @@ import { telemetryStore } from "./store";
 function UnifiedBottomCapsuleInner(
   props: PluginComposerItemProps & { client: PluginClientContext },
 ) {
-  const { client, theme } = props;
+  const { client, theme, layout } = props;
   const { colors } = theme;
+  const compactSheet = isSheetLayout(layout);
   const composer = useComposer();
   const { data: accountsData } = useAccounts();
   useSyncExternalStore(contextStore.subscribe, contextStore.snapshot);
@@ -78,16 +80,31 @@ function UnifiedBottomCapsuleInner(
   if (showLeft && showRight) {
     return (
       <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          height: 26,
-          borderRadius: 999,
-          borderWidth: 1,
-          borderColor: tint(colors.foreground, 0.09),
-          backgroundColor: tint(colors.foreground, 0.04),
-          overflow: "hidden",
-        }}
+        style={
+          compactSheet
+            ? {
+                flexDirection: "row",
+                alignItems: "center",
+                width: "100%",
+                minHeight: 44,
+                marginTop: 4,
+                borderRadius: 12,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: tint(colors.foreground, 0.03),
+                overflow: "hidden",
+              }
+            : {
+                flexDirection: "row",
+                alignItems: "center",
+                height: 26,
+                borderRadius: 999,
+                borderWidth: 1,
+                borderColor: tint(colors.foreground, 0.09),
+                backgroundColor: tint(colors.foreground, 0.04),
+                overflow: "hidden",
+              }
+        }
       >
         <AgentContextItem
           {...props}
@@ -98,8 +115,8 @@ function UnifiedBottomCapsuleInner(
         <View
           style={{
             width: 1,
-            height: 12,
-            backgroundColor: tint(colors.foreground, 0.13),
+            height: compactSheet ? 22 : 12,
+            backgroundColor: compactSheet ? colors.border : tint(colors.foreground, 0.13),
           }}
         />
         <SessionStatsBottomTrigger {...props} client={client} splitPosition="right" snapshot={snap} />

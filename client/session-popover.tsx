@@ -1052,8 +1052,29 @@ export function SessionStatsBottomTrigger({
   const popoverKey = `telemetry-speed:${snap.agentId}`;
   const compactSheet = isSheetLayout(layout);
 
-  const splitTriggerOverrides =
-    splitPosition === "right"
+  const splitTriggerOverrides = compactSheet
+    ? splitPosition === "right"
+      ? {
+          width: "100%",
+          minHeight: 44,
+          paddingVertical: 10,
+          paddingHorizontal: 12,
+          justifyContent: "center" as const,
+          gap: 6,
+          borderRadius: 0,
+        }
+      : {
+          width: "100%",
+          minHeight: 44,
+          paddingVertical: 10,
+          paddingHorizontal: 14,
+          gap: 8,
+          borderRadius: 12,
+          borderWidth: 1,
+          borderColor: colors.border,
+          backgroundColor: withAlpha(colors.foreground, 0.03),
+        }
+    : splitPosition === "right"
       ? {
           height: 24,
           paddingVertical: 0,
@@ -1082,22 +1103,38 @@ export function SessionStatsBottomTrigger({
       icon={<Icon name="Activity" size={16} color={colors.accent} />}
       accessibilityLabel={title}
       closeLabel="关闭"
-      triggerStyle={() => splitTriggerOverrides}
+      containerStyle={
+        compactSheet
+          ? splitPosition === "right"
+            ? { flex: 1, minWidth: 0 }
+            : { width: "100%", marginTop: 4 }
+          : undefined
+      }
+      triggerStyle={({ open: isOpen, pressed }) => ({
+        ...splitTriggerOverrides,
+        ...(compactSheet && splitPosition === "solo" && (isOpen || pressed)
+          ? { backgroundColor: withAlpha(colors.foreground, isOpen ? 0.08 : 0.06) }
+          : {}),
+      })}
       trigger={() => (
         <>
-          <Icon name="Activity" size={13} color={colors.accent} />
+          <Icon name="Activity" size={compactSheet ? 15 : 13} color={colors.accent} />
           <Text
             numberOfLines={1}
             style={{
-              fontSize: 12,
-              lineHeight: 16,
+              fontSize: compactSheet ? 13 : 12,
+              lineHeight: compactSheet ? 18 : 16,
               fontWeight: "500",
               color: colors.foreground,
+              ...(compactSheet && splitPosition === "solo" ? { flex: 1 } : {}),
               ...TABULAR_NUMS,
             }}
           >
             {label}
           </Text>
+          {compactSheet && splitPosition === "solo" ? (
+            <Icon name="ChevronRight" size={15} color={colors.foregroundMuted} />
+          ) : null}
         </>
       )}
     >

@@ -19,6 +19,7 @@ export interface BottomPopoverProps {
   closeLabel: string;
   trigger: (state: { open: boolean; pressed: boolean; hovered?: boolean }) => ReactNode;
   triggerStyle?: (state: { open: boolean; pressed: boolean; hovered?: boolean }) => Record<string, unknown>;
+  containerStyle?: Record<string, unknown>;
   header?: ReactNode;
   footer?: ReactNode;
   overlay?: ReactNode;
@@ -38,6 +39,7 @@ export function BottomPopover({
   closeLabel,
   trigger,
   triggerStyle,
+  containerStyle,
   header,
   footer,
   overlay,
@@ -101,7 +103,7 @@ export function BottomPopover({
       : null;
 
   return (
-    <View ref={anchorRef} collapsable={false}>
+    <View ref={anchorRef} collapsable={false} style={containerStyle}>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={accessibilityLabel}
