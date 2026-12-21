@@ -102,7 +102,10 @@ export function createUsageSource(
   isYielded?: () => boolean,
 ): ManualUsageSourceRegistration {
   return {
-    id: "antigravity-accounts",
+    // Must stay distinct from standalone `antigravity-accounts` so enabling/installing
+    // paseo-antigravity-console while agy-telemetry is running never trips Paseo's
+    // global UsageSourceRegistry duplicate-ID check.
+    id: "agy-telemetry-accounts",
     label: "Antigravity accounts",
     icon: "assets/antigravity-mark.svg",
     refresh: "manual",
@@ -119,6 +122,12 @@ export function createUsageSource(
       }));
     },
     async fetch(value: unknown) {
+      if (isYielded?.()) {
+        return unavailable({
+          kind: "no_quota",
+          detail: "Managed by the external Antigravity Console plugin.",
+        });
+      }
       await service.init();
       const { accountId } = input.parse(value);
       const account = accountId === SYSTEM_ACCOUNT_ID ? null : service.store.get(accountId);

@@ -718,7 +718,7 @@ describe("antigravity-console integration", () => {
     try {
       const rpcs = new Map<string, (...args: unknown[]) => unknown>();
       const hookNames: string[] = [];
-      let usageSources = 0;
+      const registeredSources: Array<{ id: string; discover: (scope: { kind: string }) => Promise<unknown[]> }> = [];
 
       const fakeServer = {
         registerSettings() {
@@ -735,14 +735,17 @@ describe("antigravity-console integration", () => {
           hookNames.push(name);
           return () => {};
         },
-        registerUsageSource() {
-          usageSources += 1;
+        registerUsageSource(source: { id: string; discover: (scope: { kind: string }) => Promise<unknown[]> }) {
+          registeredSources.push(source);
           return () => {};
         },
       };
 
       const stop = contributeServer(fakeServer as never);
-      assert.equal(usageSources, 0);
+      assert.equal(registeredSources.length, 1);
+      assert.equal(registeredSources[0]?.id, "agy-telemetry-accounts");
+      assert.notEqual(registeredSources[0]?.id, "antigravity-accounts");
+      assert.deepEqual(await registeredSources[0]!.discover({ kind: "global" }), []);
       assert.equal(hookNames.includes("agent.create.before"), false);
       assert.equal(hookNames.includes("agent.archive.after"), false);
       assert.ok(hookNames.includes("agent.open.before"));

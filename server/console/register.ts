@@ -117,7 +117,6 @@ export function registerAntigravityConsoleServer(server: PluginServerContext): (
 
   const fallback = new FallbackController(service, pending, orchestrator);
   let exclusiveActive = false;
-  let usageSourceRegistered = false;
   let warmup: ReturnType<typeof setTimeout> | null = null;
   let quotaTimer: ReturnType<typeof setInterval> | null = null;
   let sweepTimer: ReturnType<typeof setInterval> | null = null;
@@ -246,12 +245,13 @@ export function registerAntigravityConsoleServer(server: PluginServerContext): (
       ),
       ...orchestrator.register(),
     ];
-
-    if (!usageSourceRegistered) {
-      usageSourceRegistered = true;
-      server.registerUsageSource(createUsageSource(service, () => externalConsole.isActive()));
-    }
   };
+
+  // Paseo only publishes usage sources registered synchronously during contribute().
+  // Use our own unique source ID ("agy-telemetry-accounts") and check externalConsole live
+  // inside discover()/fetch() so hot-enabling or disabling standalone `antigravity-accounts`
+  // never causes a Duplicate usage source error or duplicate Usage cards.
+  server.registerUsageSource(createUsageSource(service, () => externalConsole.refresh().active));
 
   if (!initialExternal.active) {
     startExclusiveServerFeatures();
