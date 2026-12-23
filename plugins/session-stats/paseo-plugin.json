@@ -2,7 +2,7 @@
   "id": "paseo-session-stats",
   "name": "Paseo Session Stats",
   "description": "Real-time token throughput, TTFT, cache hit rate sparkline, and cost telemetry popover for all Paseo providers.",
-  "icon": "assets/icon.jpg",
+  "icon": "assets/icon.png",
   "media": [
     "assets/popover-en.jpg"
   ],
