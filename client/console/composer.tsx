@@ -135,7 +135,7 @@ function DraftAccount({ composer }: { composer: PluginComposer }) {
 /** Account picker for drafts and the New workspace composer; running agents use the bottom toolbar button. */
 export function ComposerAccount(props: PluginComposerItemProps) {
   const composer = useComposer();
-  if (!isAntigravityProvider(composer.agent.provider)) return null;
   if (composer.context === "agent") return <AgentAccountItem {...props} />;
+  if (!isAntigravityProvider(composer.agent.provider)) return null;
   return <DraftAccount composer={composer} />;
 }

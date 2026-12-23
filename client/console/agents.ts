@@ -524,7 +524,7 @@ export function observeAgents(
     emit();
   }
 
-  function remove(id: string): boolean {
+  function remove(id: string, options?: { keepScheduled?: boolean }): boolean {
     const had = agents.delete(id);
     if (had) sessionGen.set(id, (sessionGen.get(id) ?? 0) + 1);
     confirmAfterSwitch.delete(id);
@@ -537,7 +537,7 @@ export function observeAgents(
     tasksPillSigs.delete(id);
     subagentCounts.delete(id);
     pendingQuestionsByAgent.delete(id);
-    scheduledSwitches.delete(id);
+    if (!options?.keepScheduled) scheduledSwitches.delete(id);
     lastPolledAt.delete(id);
     contextStore.delete(id);
     tasksStore.delete(id);
@@ -545,7 +545,19 @@ export function observeAgents(
   }
 
   function upsert(row: AgentRow): boolean {
-    if (row.archivedAt || !isAntigravityProvider(row.provider)) return remove(row.id);
+    if (row.archivedAt) return remove(row.id);
+    if (!isAntigravityProvider(row.provider)) {
+      const pendingId = pendingAccountIdFromMetadata(row.metadata);
+      const prevPending = scheduledSwitches.get(row.id);
+      if (pendingId) {
+        scheduledSwitches.set(row.id, pendingId);
+      } else {
+        scheduledSwitches.delete(row.id);
+      }
+      const pendingChanged = prevPending !== (pendingId ?? undefined);
+      const removed = remove(row.id, { keepScheduled: Boolean(pendingId) });
+      return removed || pendingChanged;
+    }
     const member: ObservedAgent = {
       id: row.id,
       sessionKey: persistenceSessionKey(row.persistence),
@@ -737,20 +749,26 @@ export function observeAgents(
     description: messages.message("slash"),
     argumentHint: messages.message("hint"),
     async onSubmit({ agent, args }) {
-      if (!isAntigravityProvider(agent.provider)) return notify(client.i18n.t(messages, "only"));
+      const liveIsAntigravity = isAntigravityProvider(agent.provider);
+      const input = args.trim().toLowerCase();
+      if (input === "cancel" || input === "clear") {
+        await cancelScheduledSwitch(agent.id);
+        return;
+      }
       const state = await client.rpc(listAccountsRpc, {});
       applyAccounts(state);
       const list = state.accounts;
       const current = accountIdFromMetadata(agent.metadata);
-      const input = args.trim().toLowerCase();
+      const pending = pendingAccountIdFromMetadata(agent.metadata) ?? scheduledSwitches.get(agent.id) ?? null;
+      const quotaModel = liveIsAntigravity ? agent.model : null;
       if (!input) {
         return notify(
-          client.i18n.t(messages, "choices", {
-            label: accountNameOf(current, list),
+          client.i18n.t(messages, liveIsAntigravity ? "choices" : "choicesForSwitch", {
+            label: accountNameOf(pending ?? current, list),
             list: list
               .map((account, index) => {
                 const unavailable = !account.usable || account.status === "signed-out";
-                const quota = unavailable ? null : compactQuotaSummary(account, agent.model, client.i18n.locale);
+                const quota = unavailable ? null : compactQuotaSummary(account, quotaModel, client.i18n.locale);
                 const status = unavailable ? client.i18n.t(messages, `status.${account.status}`) : null;
                 const extras = [account.note, status, quota].filter(Boolean).join(" · ");
                 return `${index + 1}. ${nameOf(account.label, account.kind)}${extras ? ` (${extras})` : ""}`;
@@ -769,7 +787,7 @@ export function observeAgents(
         return notify(target.statusDetail || client.i18n.t(messages, "unusable"));
       }
       const busy = agent.status === "running" || agent.status === "initializing";
-      await switchTo(agent.id, target, busy ? "after-turn" : "now");
+      await switchTo(agent.id, target, !liveIsAntigravity || busy ? "after-turn" : "now");
     },
   });
 

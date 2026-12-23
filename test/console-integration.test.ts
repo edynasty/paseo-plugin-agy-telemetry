@@ -28,15 +28,23 @@ import {
   AGENT_ID_METADATA_KEY,
   OMP_ULTRA_BUCKET_ID,
   OMP_ULTRA_GROUP_NAME,
+  PENDING_ACCOUNT_METADATA_KEY,
   groupForPool,
   isAntigravityProvider,
+  pendingAccountIdFromMetadata,
   subagentDetailSchema,
   subagentSummarySchema,
   ultraMonthlyGroup,
   type QuotaGroup,
 } from "../shared/console/contracts";
 import { UsageStatsReader } from "../server/console/stats";
-import { AgentIdStamper, PendingSwitches } from "../server/console/hooks";
+import {
+  AgentIdStamper,
+  PendingSwitches,
+  cancelPendingSwitch,
+  registerHooks,
+  switchAgentAccount,
+} from "../server/console/hooks";
 import {
   getInstalledHookScriptPath,
   installAutoCompactHook,
@@ -1006,5 +1014,234 @@ describe("antigravity-console integration", () => {
       telemetry: result.telemetry,
     });
     assert.equal(parsedDetail.telemetry?.recent.length, 2);
+  });
+
+  it("pre-selects, cancels, and routes Antigravity accounts during non-AGY provider switches", async () => {
+    const prevPaseo = process.env.PASEO_HOME;
+    const fakePaseoHome = makeTempDir("agy-switch-routing-");
+    process.env.PASEO_HOME = fakePaseoHome;
+    try {
+      const accA = "a11111111";
+      const accB = "a22222222";
+      const records = new Map<string, { id: string; label: string; unsafeDetail: null }>([
+        [accA, { id: accA, label: "Account A", unsafeDetail: null }],
+        [accB, { id: accB, label: "Account B", unsafeDetail: null }],
+      ]);
+      const fakeService = {
+        store: {
+          get: (id: string) => records.get(id) ?? null,
+          isWritable: () => true,
+        },
+        init: async () => undefined,
+        assertAccountOpenable: () => undefined,
+        isSystemHidden: () => false,
+        isRemoving: () => false,
+        isUnsafe: () => false,
+        knownStatus: () => "signed-in" as const,
+        requireAccount: (id: string) => (id === "default" ? null : records.get(id) ?? null),
+        labelOf: (id: string) => (id === "default" ? "System" : records.get(id)?.label ?? id),
+        quotaFor: async () => ({ status: "signed-in" as const, timedOut: false }),
+        hasSignInFile: async () => true,
+        ensureAccountProfile: async () => undefined,
+        fallbackSettings: () => ({ enabled: true, retries: 1, strategy: "order" as const, preemptiveThreshold: 0 }),
+        currentRevision: () => 1,
+        workspaceDefaultFor: (wsId?: string | null) => (wsId === "ws-override" ? accB : null),
+        state: async () => ({
+          defaultAccountId: accA,
+          accounts: [
+            { id: accA, kind: "profile" as const, usable: true, status: "signed-in" as const },
+            { id: accB, kind: "profile" as const, usable: true, status: "signed-in" as const },
+          ],
+        }),
+      };
+
+      const makeFakePaseo = (initialAgents: Record<string, { provider: string; model: string | null; metadata: Record<string, unknown> }>) => {
+        let reloadCalls = 0;
+        const metadataWrites: Array<{ id: string; patch: Record<string, unknown> }> = [];
+        const agents = new Map(
+          Object.entries(initialAgents).map(([id, state]) => [
+            id,
+            {
+              id,
+              provider: state.provider,
+              model: state.model,
+              status: "idle",
+              archivedAt: null,
+              updatedAt: "2026-12-23T00:00:00.000Z",
+              metadata: { ...state.metadata },
+            },
+          ]),
+        );
+        const paseo = {
+          agents: {
+            ref(id: string) {
+              return {
+                async refresh() {
+                  const agent = agents.get(id);
+                  return agent ? { agent: { ...agent, metadata: { ...agent.metadata } } } : null;
+                },
+                async setMetadata(patch: Record<string, unknown>) {
+                  metadataWrites.push({ id, patch });
+                  const agent = agents.get(id);
+                  if (!agent) return;
+                  for (const [k, v] of Object.entries(patch)) {
+                    if (v === null) delete agent.metadata[k];
+                    else agent.metadata[k] = v;
+                  }
+                },
+                async reload() {
+                  reloadCalls += 1;
+                },
+              };
+            },
+          },
+        };
+        return { paseo, agents, metadataWrites, getReloadCalls: () => reloadCalls };
+      };
+
+      // 1. switchAgentAccount & cancelPendingSwitch on non-AGY OMP agent
+      const pending1 = new PendingSwitches(() => false);
+      const host1 = makeFakePaseo({
+        "omp-1": { provider: "omp/google-ai-ultra/gemini-helium", model: "google-ai-ultra/gemini-helium", metadata: {} },
+      });
+
+      const first = await switchAgentAccount(host1.paseo as never, fakeService as never, pending1, {
+        agentId: "omp-1",
+        accountId: accA,
+        when: "now",
+      });
+      assert.deepEqual(first, { result: "scheduled", accountLabel: "Account A" });
+      assert.equal(host1.getReloadCalls(), 0);
+      assert.equal(pendingAccountIdFromMetadata(host1.agents.get("omp-1")!.metadata), accA);
+
+      const repeat = await switchAgentAccount(host1.paseo as never, fakeService as never, pending1, {
+        agentId: "omp-1",
+        accountId: accA,
+        when: "now",
+      });
+      assert.deepEqual(repeat, { result: "unchanged", accountLabel: "Account A" });
+      assert.equal(host1.getReloadCalls(), 0);
+
+      const fallbackAttempt = await switchAgentAccount(host1.paseo as never, fakeService as never, pending1, {
+        agentId: "omp-1",
+        accountId: accB,
+        source: "fallback",
+        when: "now",
+      });
+      assert.deepEqual(fallbackAttempt, { result: "busy", accountLabel: "Account B" });
+      assert.equal(pendingAccountIdFromMetadata(host1.agents.get("omp-1")!.metadata), accA);
+
+      const cancelled = await cancelPendingSwitch(host1.paseo as never, pending1, "omp-1");
+      assert.deepEqual(cancelled, { cancelled: true });
+      assert.equal(host1.agents.get("omp-1")!.metadata[PENDING_ACCOUNT_METADATA_KEY], undefined);
+      await pending1.dispose();
+
+      // 2. agent.open.before during Paseo provider switch (OMP -> Antigravity)
+      const pending2 = new PendingSwitches(() => false);
+      const hooks = new Map<string, (payload: unknown, ctx: unknown) => Promise<unknown>>();
+      const fakeServer = {
+        addHook(name: string, fn: (payload: unknown, ctx: unknown) => Promise<unknown>) {
+          hooks.set(name, fn);
+          return () => hooks.delete(name);
+        },
+      };
+      const seenModels: Array<string | null | undefined> = [];
+      const fakeFallback = {
+        remainingQuota: () => 1,
+        lowQuotaTarget: async () => null,
+        supportsModel: (_id: string, model?: string | null) => {
+          seenModels.push(model);
+          return !model || !model.includes("gemini-helium");
+        },
+        isEligible: () => true,
+        healthOf: async (_id: string, model?: string | null) => {
+          seenModels.push(model);
+          return null;
+        },
+        pickHealthyNext: async () => null,
+        pickHealthyBest: async () => accA,
+        noteOpen: async () => undefined,
+      };
+      const removers = registerHooks(fakeServer as never, fakeService as never, pending2, fakeFallback);
+      const openBefore = hooks.get("agent.open.before")!;
+      assert.ok(openBefore);
+
+      const host2 = makeFakePaseo({
+        "omp-preselected": {
+          provider: "omp/google-ai-ultra/gemini-helium",
+          model: "google-ai-ultra/gemini-helium",
+          metadata: { [PENDING_ACCOUNT_METADATA_KEY]: { accountId: accB, requestId: "req-b", source: "user" } },
+        },
+        "omp-default": {
+          provider: "omp/google-ai-ultra/gemini-helium",
+          model: "google-ai-ultra/gemini-helium",
+          metadata: {},
+        },
+        "omp-ws-default": {
+          provider: "omp/google-ai-ultra/gemini-helium",
+          model: "google-ai-ultra/gemini-helium",
+          metadata: {},
+        },
+      });
+      const signal = new AbortController().signal;
+
+      // 2a. Pre-selected account wins & old OMP model is never checked against AGY supportsModel
+      const resPre = (await openBefore(
+        {
+          request: {
+            agentId: "omp-preselected",
+            provider: "antigravity",
+            workspaceId: "ws-default",
+            reason: "create",
+            purpose: "interactive",
+            env: {},
+            metadata: host2.agents.get("omp-preselected")!.metadata,
+          },
+        },
+        { paseo: host2.paseo, signal },
+      )) as { env: Record<string, string> };
+      assert.ok(resPre.env.HOME?.includes(accB), `expected env.HOME to include ${accB}, got ${resPre.env.HOME}`);
+      assert.ok(seenModels.every((m) => m === null));
+
+      // 2b. No prior AGY metadata -> uses global default account (accA) rather than SYSTEM_ACCOUNT_ID
+      const resGlobal = (await openBefore(
+        {
+          request: {
+            agentId: "omp-default",
+            provider: "antigravity",
+            workspaceId: "ws-default",
+            reason: "create",
+            purpose: "interactive",
+            env: {},
+            metadata: {},
+          },
+        },
+        { paseo: host2.paseo, signal },
+      )) as { env: Record<string, string> };
+      assert.ok(resGlobal.env.HOME?.includes(accA), `expected env.HOME to include ${accA}, got ${resGlobal.env.HOME}`);
+
+      // 2c. Workspace override default -> uses accB
+      const resWs = (await openBefore(
+        {
+          request: {
+            agentId: "omp-ws-default",
+            provider: "antigravity",
+            workspaceId: "ws-override",
+            reason: "create",
+            purpose: "interactive",
+            env: {},
+            metadata: {},
+          },
+        },
+        { paseo: host2.paseo, signal },
+      )) as { env: Record<string, string> };
+      assert.ok(resWs.env.HOME?.includes(accB), `expected env.HOME to include ${accB}, got ${resWs.env.HOME}`);
+      assert.ok(seenModels.every((m) => m === null));
+
+      for (const remove of removers) await remove();
+    } finally {
+      if (prevPaseo === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevPaseo;
+    }
   });
 });

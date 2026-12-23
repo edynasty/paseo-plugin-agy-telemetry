@@ -932,16 +932,31 @@ export class PendingSwitches {
       const clearCreated = !!createdRedirectFromMetadata(metadata);
       const clearAuto = metadata?.[CREATED_AUTO_METADATA_KEY] === true;
       const clearDefaultSource = metadata?.[CREATED_DEFAULT_SOURCE_METADATA_KEY] != null;
-      if (intent.persistent && (intent.accountId !== intent.forAccount || runtime || consume || clearCreated || clearAuto || clearDefaultSource)) {
+      const needsAgentIdStamp =
+        isAntigravityProvider(latest.agent.provider) && metadata?.[AGENT_ID_METADATA_KEY] !== agentId;
+      const needsAccountPatch =
+        intent.persistent &&
+        (intent.accountId !== intent.forAccount ||
+          Boolean(runtime) ||
+          consume ||
+          clearCreated ||
+          clearAuto ||
+          clearDefaultSource);
+      if (needsAccountPatch || needsAgentIdStamp) {
         await handle.setMetadata({
-          [RUNTIME_ACCOUNT_METADATA_KEY]: intent.accountId === intent.forAccount ? null : {
-            accountId: intent.accountId, forAccount: intent.forAccount,
-            confirmedAt: this.lastConfirmed.get(agentId)?.confirmedAt ?? Date.now(), consumedRequestId: intent.consumedRequestId,
-          },
-          ...(consume ? { [PENDING_ACCOUNT_METADATA_KEY]: null } : {}),
-          ...(clearCreated ? { [CREATED_REDIRECT_METADATA_KEY]: null } : {}),
-          ...(clearAuto ? { [CREATED_AUTO_METADATA_KEY]: null } : {}),
-          ...(clearDefaultSource ? { [CREATED_DEFAULT_SOURCE_METADATA_KEY]: null } : {}),
+          ...(needsAccountPatch
+            ? {
+                [RUNTIME_ACCOUNT_METADATA_KEY]: intent.accountId === intent.forAccount ? null : {
+                  accountId: intent.accountId, forAccount: intent.forAccount,
+                  confirmedAt: this.lastConfirmed.get(agentId)?.confirmedAt ?? Date.now(), consumedRequestId: intent.consumedRequestId,
+                },
+                ...(consume ? { [PENDING_ACCOUNT_METADATA_KEY]: null } : {}),
+                ...(clearCreated ? { [CREATED_REDIRECT_METADATA_KEY]: null } : {}),
+                ...(clearAuto ? { [CREATED_AUTO_METADATA_KEY]: null } : {}),
+                ...(clearDefaultSource ? { [CREATED_DEFAULT_SOURCE_METADATA_KEY]: null } : {}),
+              }
+            : {}),
+          ...(needsAgentIdStamp ? { [AGENT_ID_METADATA_KEY]: agentId } : {}),
         });
       }
       if (!active()) return;
@@ -1125,8 +1140,31 @@ export async function switchAgentAccount(
     const snapshot = await handle.refresh();
     if (!snapshot) throw new Error("That agent no longer exists.");
     const agent = snapshot.agent;
-    if (!isAntigravityProvider(agent.provider)) throw new Error("Only Antigravity agents can switch Google accounts.");
     if (agent.archivedAt) throw new Error("That agent is archived.");
+    const liveIsAntigravity = isAntigravityProvider(agent.provider);
+    if (!liveIsAntigravity) {
+      if (input.source === "fallback" || aborted()) return busy;
+      const existing = pending.queued(agentId, agent.metadata);
+      if (
+        existing &&
+        existing.accountId === targetId &&
+        !pending.isRequestInvalid(agentId, existing.requestId)
+      ) {
+        return { result: "unchanged", accountLabel };
+      }
+      await validateSwitchTarget(service, targetId);
+      if (aborted()) return busy;
+      service.assertAccountOpenable(targetId);
+      const record = {
+        accountId: targetId,
+        requestId: randomUUID(),
+        source: "user" as const,
+      };
+      const written = pending.writeRequest(agentId, record, existing, () =>
+        handle.setMetadata({ [PENDING_ACCOUNT_METADATA_KEY]: { ...record } }),
+      );
+      return { result: "scheduled", accountLabel, written };
+    }
     const current = pending.effectiveAccountId(agentId, agent.metadata, paseo);
     if (aborted() || (input.expectedFrom !== undefined && current !== input.expectedFrom) ||
         (input.expectedModel !== undefined && (agent.model ?? null) !== input.expectedModel) ||
@@ -1253,7 +1291,7 @@ export async function cancelPendingSwitch(
 ): Promise<{ cancelled: boolean }> {
   const handle = paseo.agents.ref(agentId);
   const snapshot = await handle.refresh().catch(() => null);
-  if (!snapshot || snapshot.agent.archivedAt || !isAntigravityProvider(snapshot.agent.provider)) {
+  if (!snapshot || snapshot.agent.archivedAt) {
     return { cancelled: false };
   }
   const queued = pending.queued(agentId, snapshot.agent.metadata);
@@ -1760,7 +1798,15 @@ export function registerHooks(
       const createdModel = request.metadata?.[CREATED_MODEL_METADATA_KEY];
       const isCreateRequest = request.reason === "create";
       const isInitialCreate = isCreateRequest && !snapshotFailed;
-      const model = snapshot ? snapshot.model ?? null : isCreateRequest && typeof createdModel === "string" ? createdModel : null;
+      const isProviderSwitchCreate =
+        isCreateRequest && !history && snapshot !== null && !isAntigravityProvider(snapshot.provider);
+      const model = isProviderSwitchCreate
+        ? null
+        : snapshot
+          ? snapshot.model ?? null
+          : isCreateRequest && typeof createdModel === "string"
+            ? createdModel
+            : null;
       const preStatus = snapshot?.status ?? (isInitialCreate ? null : "unknown");
       const baseline = {
         preStatus, openReason: request.reason, sawClosedPhase: false,
@@ -1830,11 +1876,24 @@ export function registerHooks(
         let accountId = consumed?.accountId ?? redirect?.accountId ?? origin;
         const createdAuto = !history && request.reason === "create" && !consumed && !workspaceDefault && metadata?.[CREATED_AUTO_METADATA_KEY] === true;
         let auto = createdAuto || workspaceDefault === AUTO_ACCOUNT_ID || (!workspaceDefault && expectedEffective === AUTO_ACCOUNT_ID);
+        const hasExplicitAccountBinding =
+          (typeof metadata?.[ACCOUNT_METADATA_KEY] === "string" &&
+            (metadata[ACCOUNT_METADATA_KEY] as string).length > 0) ||
+          Boolean(runtimeAccountFromMetadata(metadata));
+        const switchNeedsDefault = isProviderSwitchCreate && !consumed && !hasExplicitAccountBinding;
+        if (switchNeedsDefault) {
+          const fallbackActive = Boolean(service.fallbackSettings().enabled && fallback);
+          const resolved = await resolveDefaultAccountTarget(service, request.workspaceId, fallbackActive, wait);
+          check();
+          accountId = resolved.accountId;
+          auto = resolved.accountId === AUTO_ACCOUNT_ID;
+        }
         // Any session landing on the hidden System sign-in (bound to default, or with a cleared
         // queued switch onto default) is routed via the exact same new-agent target resolution.
         const hiddenSystemReroute =
           !history &&
           !consumed &&
+          !switchNeedsDefault &&
           service.isSystemHidden() &&
           (accountId === SYSTEM_ACCOUNT_ID || hiddenSystemQueued || clearedHiddenSystemSwitch);
         if (hiddenSystemReroute) {
@@ -1844,7 +1903,8 @@ export function registerHooks(
           accountId = resolved.accountId;
           auto = resolved.accountId === AUTO_ACCOUNT_ID;
         }
-        const stableAutomaticOrigin = hiddenSystemReroute ? undefined : automaticOrigin;
+        const reroutedToDefault = hiddenSystemReroute || switchNeedsDefault;
+        const stableAutomaticOrigin = reroutedToDefault ? undefined : automaticOrigin;
         if (!consumed && auto && (excluded.has(accountId) || (createdAuto &&
             (!fallback?.isEligible(accountId, model) || await wait(fallback.healthOf(accountId, model)))))) {
           accountId = AUTO_ACCOUNT_ID;
@@ -1857,9 +1917,9 @@ export function registerHooks(
           }
           accountId = picked ?? SYSTEM_ACCOUNT_ID;
         }
-        let redirectFrom = hiddenSystemReroute ? undefined : redirect?.redirectFrom;
-        let reason: FallbackEvent["reason"] | null = hiddenSystemReroute ? null : (redirect?.reason ?? null);
-        const confirmedReplay = !hiddenSystemReroute && Boolean(redirect?.confirmed && redirect.accountId === accountId);
+        let redirectFrom = reroutedToDefault ? undefined : redirect?.redirectFrom;
+        let reason: FallbackEvent["reason"] | null = reroutedToDefault ? null : (redirect?.reason ?? null);
+        const confirmedReplay = !reroutedToDefault && Boolean(redirect?.confirmed && redirect.accountId === accountId);
         const cancelled = preparingRequest && pending.requestState(agentId, preparingRequest) === "cancelled";
         const chooseRedirect = async (from: string) => {
           if (history || !fallback || !service.fallbackSettings().enabled) return null;
@@ -1881,7 +1941,7 @@ export function registerHooks(
           }
           return next && service.fallbackSettings().enabled ? { accountId: next, reason: problem ?? "low-quota" as const } : null;
         };
-        if (!history && !consumed && !cancelled && (hiddenSystemReroute || !redirect)) {
+        if (!history && !consumed && !cancelled && (reroutedToDefault || !redirect)) {
           const next = await chooseRedirect(accountId);
           if (next) {
             redirectFrom = accountId;
@@ -1958,7 +2018,7 @@ export function registerHooks(
         const configured = configuredAccountIdFromMetadata(metadata);
         const hasDefaultSourceMarker = metadata?.[CREATED_DEFAULT_SOURCE_METADATA_KEY] != null;
         const needsIntentPersistence = Boolean(consumed || redirectFrom || replay || configured === AUTO_ACCOUNT_ID ||
-          workspaceDefault || hasDefaultSourceMarker ||
+          workspaceDefault || hasDefaultSourceMarker || switchNeedsDefault ||
           accountId !== expectedEffective || accountId !== previousAccount || redirect || marker || createdAuto);
         const watchDelivery = needsIntentPersistence || request.reason === "refresh";
         using feed = !history && watchDelivery && typeof handle.subscribe === "function" ? pending.acquireFeed(paseo) : undefined;
