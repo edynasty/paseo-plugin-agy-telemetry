@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -29,9 +30,12 @@ import {
   OMP_ULTRA_GROUP_NAME,
   groupForPool,
   isAntigravityProvider,
+  subagentDetailSchema,
+  subagentSummarySchema,
   ultraMonthlyGroup,
   type QuotaGroup,
 } from "../shared/console/contracts";
+import { UsageStatsReader } from "../server/console/stats";
 import { AgentIdStamper, PendingSwitches } from "../server/console/hooks";
 import {
   getInstalledHookScriptPath,
@@ -848,5 +852,159 @@ describe("antigravity-console integration", () => {
 
     stamper.dispose();
     pending.dispose();
+  });
+
+  it("computes subagent TPS, TTFT, cache hit rate, thinking tokens, and recent samples from SQLite DB", async () => {
+    const req = createRequire(import.meta.url);
+    const bunSqlite = req("bun:sqlite") as {
+      Database: new (path: string) => {
+        exec(sql: string): void;
+        prepare(sql: string): { run(...args: unknown[]): void };
+        close(): void;
+      };
+    };
+    const { Database } = bunSqlite;
+    const encodeVarint = (value: number): Buffer => {
+      const out: number[] = [];
+      let v = value;
+      while (v >= 0x80) {
+        out.push((v & 0x7f) | 0x80);
+        v = Math.floor(v / 128);
+      }
+      out.push(v & 0x7f);
+      return Buffer.from(out);
+    };
+    const encodeFieldVarint = (field: number, value: number): Buffer =>
+      Buffer.concat([encodeVarint((field << 3) | 0), encodeVarint(value)]);
+    const encodeFieldBytes = (field: number, payload: Buffer | string): Buffer => {
+      const buf = typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
+      return Buffer.concat([encodeVarint((field << 3) | 2), encodeVarint(buf.length), buf]);
+    };
+    const encodeDuration = (sec: number, nanos = 0): Buffer =>
+      Buffer.concat([
+        ...(sec ? [encodeFieldVarint(1, sec)] : []),
+        ...(nanos ? [encodeFieldVarint(2, nanos)] : []),
+      ]);
+
+    const root = makeTempDir("agy-subagent-stats-");
+    const convDir = join(root, "conversations");
+    mkdirSync(convDir, { recursive: true });
+    const subId = "11111111-2222-3333-4444-555555555555";
+    const dbPath = join(convDir, `${subId}.db`);
+
+    const makeGen = (opts: {
+      input: number;
+      output: number;
+      cached: number;
+      thinking: number;
+      ttftSec: number;
+      streamSec: number;
+      model: string;
+      responseId: string;
+    }): Buffer => {
+      const usage = Buffer.concat([
+        encodeFieldVarint(2, opts.input),
+        encodeFieldVarint(3, opts.output),
+        encodeFieldVarint(5, opts.cached),
+        encodeFieldVarint(9, opts.thinking),
+      ]);
+      const chat = Buffer.concat([
+        encodeFieldBytes(4, usage),
+        encodeFieldBytes(11, encodeDuration(opts.ttftSec)),
+        encodeFieldBytes(12, encodeDuration(opts.streamSec)),
+        encodeFieldBytes(19, opts.model),
+        encodeFieldBytes(21, "Gemini 4 Neon"),
+      ]);
+      return Buffer.concat([
+        encodeFieldBytes(1, chat),
+        encodeFieldBytes(4, opts.responseId),
+      ]);
+    };
+
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);
+    `);
+    const insGen = db.prepare("INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)");
+    const g0 = makeGen({
+      input: 1000,
+      output: 500,
+      cached: 9000,
+      thinking: 200,
+      ttftSec: 2,
+      streamSec: 3,
+      model: "gemini-pro-orchestrator-neon",
+      responseId: "resp-0",
+    });
+    const g1 = makeGen({
+      input: 2000,
+      output: 1200,
+      cached: 18000,
+      thinking: 400,
+      ttftSec: 1,
+      streamSec: 5,
+      model: "gemini-pro-orchestrator-neon",
+      responseId: "resp-1",
+    });
+    insGen.run(0, g0, g0.length);
+    insGen.run(1, g1, g1.length);
+    db.close();
+
+    const reader = new UsageStatsReader(undefined, { roots: [root] });
+    const result = await reader.conversationCost(subId);
+    assert.ok(result);
+    assert.equal(result.stats.requests, 2);
+    assert.equal(result.stats.timedRequests, 2);
+    // Call 0: 500 / (2+3) = 100 tok/s; Call 1: 1200 / (1+5) = 200 tok/s
+    // Avg: 1700 / 11 = 154.545... tok/s
+    assert.ok(Math.abs((result.stats.avgTps ?? 0) - 1700 / 11) < 1e-6);
+    assert.ok(Math.abs((result.stats.peakTps ?? 0) - 200) < 1e-6);
+    assert.ok(Math.abs((result.stats.lastTps ?? 0) - 200) < 1e-6);
+    assert.ok(Math.abs((result.stats.avgTtftSeconds ?? 0) - 1.5) < 1e-6);
+    // Cached = 27000, input = 3000 -> cache hit = 27000 / 30000 = 0.9
+    assert.ok(Math.abs((result.stats.cacheHitRate ?? 0) - 0.9) < 1e-6);
+    assert.equal(result.stats.thinkingTokens, 600);
+    assert.equal(result.stats.modelSeconds, 11);
+    assert.equal(result.telemetry.recent.length, 2);
+    assert.equal(result.telemetry.contextUsed, 21200);
+    assert.equal(result.telemetry.contextSize, 1_048_576);
+
+    const parsedSummary = subagentSummarySchema.parse({
+      id: subId,
+      parentId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      depth: 1,
+      role: "Reviewer",
+      type: "research",
+      task: "Audit implementation",
+      state: "done",
+      phase: null,
+      activity: null,
+      steps: 10,
+      tools: 4,
+      model: "gemini-pro-orchestrator-neon",
+      inputTokens: 3000,
+      outputTokens: 1700,
+      cachedTokens: 27000,
+      startedAt: "2026-12-23T00:00:00.000Z",
+      updatedAt: "2026-12-23T00:01:00.000Z",
+      reportedAt: "2026-12-23T00:01:00.000Z",
+      estimatedCostUsd: result.cost,
+      pricedRequests: result.pricedRequests,
+      unpricedRequests: result.unpricedRequests,
+      stats: result.stats,
+    });
+    assert.equal(parsedSummary.stats?.requests, 2);
+
+    const parsedDetail = subagentDetailSchema.parse({
+      summary: parsedSummary,
+      entries: [],
+      report: null,
+      artifacts: [],
+      truncated: false,
+      totalEntries: 0,
+      telemetry: result.telemetry,
+    });
+    assert.equal(parsedDetail.telemetry?.recent.length, 2);
   });
 });

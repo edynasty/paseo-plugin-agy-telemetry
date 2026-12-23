@@ -556,6 +556,30 @@
       "input": "新输入",
       "cached": "缓存命中",
       "output": "输出"
+    },
+    "stats": {
+      "avgSpeed": "平均速度",
+      "peakSpeed": "峰值 {{value}}",
+      "lastSpeed": "最近 {{value}}",
+      "cacheHit": "缓存命中率",
+      "cacheShort": "缓存 {{pct}}",
+      "avgTtft": "平均首字",
+      "ttftShort": "TTFT {{value}}",
+      "requests_one": "{{count}} 次请求",
+      "requests_other": "{{count}} 次请求",
+      "modelTime": "模型耗时",
+      "toolTime": "工具 {{value}}",
+      "thinking": "思考 {{value}}",
+      "context": "上下文 {{used}} / {{size}}",
+      "compactions_one": "{{count}} 次压缩",
+      "compactions_other": "{{count}} 次压缩",
+      "retries_one": "{{count}} 次重试",
+      "retries_other": "{{count}} 次重试",
+      "errors_one": "{{count}} 个错误",
+      "errors_other": "{{count}} 个错误",
+      "trendTitle": "近期吞吐与缓存",
+      "showTrend": "展开趋势",
+      "hideTrend": "收起趋势"
     }
   },
   "orchestrator": {

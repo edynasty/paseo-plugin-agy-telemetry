@@ -556,6 +556,30 @@
       "input": "New input",
       "cached": "Cached",
       "output": "Output"
+    },
+    "stats": {
+      "avgSpeed": "Avg speed",
+      "peakSpeed": "Peak {{value}}",
+      "lastSpeed": "Last {{value}}",
+      "cacheHit": "Cache hit",
+      "cacheShort": "Cache {{pct}}",
+      "avgTtft": "Avg TTFT",
+      "ttftShort": "TTFT {{value}}",
+      "requests_one": "{{count}} request",
+      "requests_other": "{{count}} requests",
+      "modelTime": "Model time",
+      "toolTime": "Tools {{value}}",
+      "thinking": "Thinking {{value}}",
+      "context": "Context {{used}} / {{size}}",
+      "compactions_one": "{{count}} compaction",
+      "compactions_other": "{{count}} compactions",
+      "retries_one": "{{count}} retry",
+      "retries_other": "{{count}} retries",
+      "errors_one": "{{count}} error",
+      "errors_other": "{{count}} errors",
+      "trendTitle": "Recent throughput & cache",
+      "showTrend": "Show chart",
+      "hideTrend": "Hide chart"
     }
   },
   "orchestrator": {

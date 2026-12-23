@@ -21,10 +21,13 @@ import {
   type SubagentCheck,
   type SubagentState,
   type SubagentSummary,
+  type SubagentTelemetry,
   type TranscriptEntry,
 } from "../../shared/console/contracts";
 import { estimateRequestCost, resolveEffectiveRates, resolvePricingKey, type ModelRates } from "../../shared/console/pricing";
-import { clockTime, duration, tokens, upper, usd } from "./format";
+import { SpeedChart } from "./bottom/SpeedChart";
+import { formatDurationCompact, formatLatencySeconds } from "./bottom/speedLogic";
+import { clockTime, duration, percent, tokens, upper, usd } from "./format";
 import { errorMessage, messages } from "./messages";
 import { usePricingOverrides } from "./pricing";
 import { stripSystemMessageNoise } from "./subagentNoise";
@@ -171,6 +174,48 @@ function metaLine(
   return parts.join(" · ");
 }
 
+function resolveCacheHitRate(
+  summary: SubagentSummary,
+  telemetry?: SubagentTelemetry | null,
+): number | null {
+  const authoritative = telemetry?.cacheHitRate ?? summary.stats?.cacheHitRate;
+  if (authoritative !== undefined && authoritative !== null) return authoritative;
+  const denom = summary.cachedTokens + summary.inputTokens;
+  return denom > 0 ? summary.cachedTokens / denom : null;
+}
+
+function cacheHitTone(rate: number): Tone {
+  if (rate >= 0.8) return "success";
+  if (rate >= 0.5) return "warning";
+  return "danger";
+}
+
+function formatTpsCompact(tps: number): string {
+  return tps >= 100 ? String(Math.round(tps)) : tps.toFixed(1);
+}
+
+/** "156 tok/s · 缓存 92% · TTFT 3.4 秒" */
+function telemetryLine(
+  summary: SubagentSummary,
+  t: Translate,
+  locale: string,
+): string | null {
+  const parts: string[] = [];
+  const avgTps = summary.stats?.avgTps ?? null;
+  if (avgTps !== null) {
+    parts.push(`${formatTpsCompact(avgTps)} tok/s`);
+  }
+  const cacheRate = resolveCacheHitRate(summary);
+  if (cacheRate !== null) {
+    parts.push(t("subagents.stats.cacheShort", { pct: percent(cacheRate, locale) }));
+  }
+  const avgTtft = summary.stats?.avgTtftSeconds ?? null;
+  if (avgTtft !== null) {
+    parts.push(t("subagents.stats.ttftShort", { value: formatLatencySeconds(avgTtft, locale) }));
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 function activityLine(summary: SubagentSummary | undefined, t: Translate): string | null {
   if (!summary) return null;
   if (summary.state === "running" && summary.phase === "thinking") return t("subagents.thinking");
@@ -182,7 +227,15 @@ function transcriptToMarkdown(
   entries: readonly TranscriptEntry[],
   report: string | null,
   truncationNote?: string | null,
+  telemetry?: SubagentTelemetry | null,
 ): string {
+  const effectiveStats = telemetry ?? summary.stats ?? null;
+  const cacheRate = resolveCacheHitRate(summary, telemetry);
+  const speedParts: string[] = [];
+  if (effectiveStats?.avgTps != null) speedParts.push(`avg ${effectiveStats.avgTps.toFixed(1)} tok/s`);
+  if (effectiveStats?.peakTps != null) speedParts.push(`peak ${effectiveStats.peakTps.toFixed(1)} tok/s`);
+  if (effectiveStats?.avgTtftSeconds != null) speedParts.push(`TTFT ${effectiveStats.avgTtftSeconds.toFixed(1)}s`);
+  if (cacheRate !== null) speedParts.push(`cache hit ${(cacheRate * 100).toFixed(1)}%`);
   const lines: string[] = [
     `# ${summary.role ?? summary.type ?? summary.id}`,
     "",
@@ -190,6 +243,7 @@ function transcriptToMarkdown(
     `- **State**: ${summary.state}`,
     summary.model ? `- **Model**: ${summary.model}` : "",
     `- **Tokens**: ${summary.inputTokens} input / ${summary.cachedTokens} cached / ${summary.outputTokens} output`,
+    speedParts.length ? `- **Stats**: ${speedParts.join(" · ")}` : "",
     truncationNote ? `- **Note**: ${truncationNote}` : "",
     "",
   ].filter(Boolean);
@@ -351,7 +405,9 @@ export function createSubagentViews(client: PluginClientContext) {
           ) : null}
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, marginTop: 2 }}>
             <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, flex: 1 }}>
-              {summary ? metaLine(summary, t, locale, overrides) : ""}
+              {summary
+                ? [metaLine(summary, t, locale, overrides), telemetryLine(summary, t, locale)].filter(Boolean).join(" · ")
+                : ""}
             </Text>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
               <Text style={{ ...font.caption, fontWeight: "500", color: colors.accent }}>{t("subagents.open")}</Text>
@@ -750,6 +806,7 @@ export function createSubagentViews(client: PluginClientContext) {
               const parent = subagent.depth > 1 ? byId.get(subagent.parentId) : undefined;
               const name = subagent.role ?? subagent.type ?? subagent.id.slice(0, 8);
               const meta = metaLine(subagent, t, locale, overrides);
+              const telemetrySummary = telemetryLine(subagent, t, locale);
               return (
                 <Pressable
                   key={subagent.id}
@@ -812,6 +869,11 @@ export function createSubagentViews(client: PluginClientContext) {
                     <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
                       {meta}
                     </Text>
+                    {telemetrySummary ? (
+                      <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, opacity: 0.85 }}>
+                        {telemetrySummary}
+                      </Text>
+                    ) : null}
                   </View>
                   <View style={{ paddingTop: 3 }}>
                     <Icon name="ChevronRight" size={13} color={colors.foregroundMuted} />
@@ -858,6 +920,7 @@ const ListRow = memo(function ListRow({
 }) {
   const color = toneColor(colors, STATE_TONE[subagent.state]);
   const activity = activityLine(subagent, t);
+  const telemetrySummary = telemetryLine(subagent, t, locale);
   return (
     <Pressable
       accessibilityRole="button"
@@ -911,6 +974,11 @@ const ListRow = memo(function ListRow({
         <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
           {metaLine(subagent, t, locale, overrides)}
         </Text>
+        {telemetrySummary ? (
+          <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, opacity: 0.85 }}>
+            {telemetrySummary}
+          </Text>
+        ) : null}
       </View>
     </Pressable>
   );
@@ -1122,7 +1190,7 @@ function Detail({
             total: source.totalEntries ?? exportEntries.length,
           })
         : null;
-      const md = transcriptToMarkdown(summary, exportEntries, exportReport, truncationNote);
+      const md = transcriptToMarkdown(summary, exportEntries, exportReport, truncationNote, source?.telemetry ?? detail?.telemetry ?? null);
       await copyText(md);
       toast.show(
         source?.truncated
@@ -1168,7 +1236,15 @@ function Detail({
           ) : null}
         </View>
         <Text style={{ ...font.small, ...tabular, color: colors.foregroundMuted }}>{facts}</Text>
-        <TokenBar colors={colors} summary={summary} t={t} />
+        <TokenBar colors={colors} summary={summary} telemetry={detail?.telemetry ?? null} t={t} locale={locale} />
+        <SubagentStatsPanel
+          colors={colors}
+          summary={summary}
+          telemetry={detail?.telemetry ?? null}
+          compact={compact}
+          t={t}
+          locale={locale}
+        />
       </View>
 
       {query.isError && !detail ? (
@@ -1362,9 +1438,22 @@ function Detail({
 }
 
 /** One stacked bar of where the subagent's tokens went: cache hits, new input, output. */
-function TokenBar({ colors, summary, t }: { colors: Colors; summary: SubagentSummary; t: Translate }) {
+function TokenBar({
+  colors,
+  summary,
+  telemetry,
+  t,
+  locale,
+}: {
+  colors: Colors;
+  summary: SubagentSummary;
+  telemetry: SubagentTelemetry | null;
+  t: Translate;
+  locale: string;
+}) {
   const total = summary.cachedTokens + summary.inputTokens + summary.outputTokens;
   if (!total) return null;
+  const cacheRate = resolveCacheHitRate(summary, telemetry);
   const parts = [
     { key: "cached", value: summary.cachedTokens, color: tint(colors.accent, 0.35) },
     { key: "input", value: summary.inputTokens, color: colors.accent },
@@ -1383,10 +1472,262 @@ function TokenBar({ colors, summary, t }: { colors: Colors; summary: SubagentSum
             <View style={{ width: 8, height: 8, borderRadius: 2, backgroundColor: part.color }} />
             <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
               {t(`subagents.tokens.${part.key}`)} {tokens(part.value)}
+              {part.key === "cached" && cacheRate !== null ? ` (${percent(cacheRate, locale)})` : ""}
             </Text>
           </View>
         ))}
       </View>
+    </View>
+  );
+}
+
+function SubagentStatTile({
+  colors,
+  label,
+  value,
+  unit,
+  subtext,
+  valueColor,
+  compact,
+}: {
+  colors: Colors;
+  label: string;
+  value: string;
+  unit?: string;
+  subtext?: string | null;
+  valueColor?: string;
+  compact: boolean;
+}) {
+  return (
+    <View
+      style={{
+        flexGrow: 1,
+        flexBasis: compact ? "45%" : "22%",
+        minWidth: compact ? 132 : 144,
+        borderWidth: 1,
+        borderColor: colors.border,
+        borderRadius: radius.md,
+        backgroundColor: colors.surface1,
+        paddingHorizontal: space.md,
+        paddingVertical: space.sm,
+        gap: 2,
+      }}
+    >
+      <Text numberOfLines={1} style={{ ...font.overline, color: colors.foregroundMuted }}>
+        {label}
+      </Text>
+      <View style={{ flexDirection: "row", alignItems: "baseline", gap: 4 }}>
+        <Text
+          numberOfLines={1}
+          style={{
+            fontSize: 16,
+            lineHeight: 20,
+            fontWeight: "600",
+            ...tabular,
+            color: valueColor ?? colors.foreground,
+          }}
+        >
+          {value}
+        </Text>
+        {unit ? (
+          <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
+            {unit}
+          </Text>
+        ) : null}
+      </View>
+      {subtext ? (
+        <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
+          {subtext}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+function SubagentStatsPanel({
+  colors,
+  summary,
+  telemetry,
+  compact,
+  t,
+  locale,
+}: {
+  colors: Colors;
+  summary: SubagentSummary;
+  telemetry: SubagentTelemetry | null;
+  compact: boolean;
+  t: Translate;
+  locale: string;
+}) {
+  const [chartOpen, setChartOpen] = useState(!compact);
+  const stats = telemetry ?? summary.stats ?? null;
+  const cacheRate = resolveCacheHitRate(summary, telemetry);
+  const avgTps = stats?.avgTps ?? null;
+  const peakTps = stats?.peakTps ?? null;
+  const lastTps = stats?.lastTps ?? null;
+  const avgTtft = stats?.avgTtftSeconds ?? null;
+  const requests = stats?.requests ?? 0;
+  const modelSeconds = stats?.modelSeconds ?? 0;
+  const toolSeconds = stats?.toolSeconds ?? null;
+  const thinkingTokens = stats?.thinkingTokens ?? 0;
+  const errors = stats?.errors ?? 0;
+  const retries = stats?.retries ?? 0;
+  const compactions = stats?.compactions ?? 0;
+  const contextUsed = telemetry?.contextUsed ?? null;
+  const contextSize = telemetry?.contextSize ?? null;
+  const recent = telemetry?.recent ?? [];
+
+  const hasAnyTile =
+    avgTps !== null ||
+    cacheRate !== null ||
+    avgTtft !== null ||
+    modelSeconds > 0 ||
+    (toolSeconds !== null && toolSeconds > 0);
+
+  if (!hasAnyTile && recent.length < 2) return null;
+
+  const speedSubParts: string[] = [];
+  if (peakTps !== null) speedSubParts.push(t("subagents.stats.peakSpeed", { value: peakTps.toFixed(1) }));
+  if (lastTps !== null) speedSubParts.push(t("subagents.stats.lastSpeed", { value: lastTps.toFixed(1) }));
+
+  const promptTotal = summary.cachedTokens + summary.inputTokens;
+  const cacheSubtext = promptTotal > 0 ? `${tokens(summary.cachedTokens)} / ${tokens(promptTotal)}` : null;
+
+  const ttftSubtext = requests > 0 ? t("subagents.stats.requests", { count: requests }) : null;
+
+  const thinkingPct =
+    thinkingTokens > 0 && summary.outputTokens > 0
+      ? percent(Math.min(1, thinkingTokens / summary.outputTokens), locale)
+      : null;
+
+  const timeSubParts: string[] = [];
+  if (toolSeconds !== null && toolSeconds > 0) {
+    timeSubParts.push(t("subagents.stats.toolTime", { value: formatDurationCompact(toolSeconds, locale) }));
+  }
+  if (thinkingTokens > 0 && timeSubParts.length === 0) {
+    timeSubParts.push(
+      thinkingPct
+        ? `${t("subagents.stats.thinking", { value: tokens(thinkingTokens) })} (${thinkingPct})`
+        : t("subagents.stats.thinking", { value: tokens(thinkingTokens) }),
+    );
+  }
+
+  const secondaryFacts: string[] = [];
+  if (thinkingTokens > 0 && toolSeconds !== null && toolSeconds > 0) {
+    secondaryFacts.push(
+      thinkingPct
+        ? `${t("subagents.stats.thinking", { value: tokens(thinkingTokens) })} (${thinkingPct})`
+        : t("subagents.stats.thinking", { value: tokens(thinkingTokens) }),
+    );
+  }
+  if (contextUsed !== null && contextUsed > 0 && contextSize) {
+    const ctxPct = percent(Math.min(1, contextUsed / contextSize), locale);
+    secondaryFacts.push(
+      `${t("subagents.stats.context", { used: tokens(contextUsed), size: tokens(contextSize) })} (${ctxPct})`,
+    );
+  }
+
+  const chartSummaryParts: string[] = [];
+  if (avgTps !== null) chartSummaryParts.push(t("bottom.speed.chartAvg", { value: avgTps.toFixed(1) }));
+  if (cacheRate !== null) chartSummaryParts.push(t("bottom.speed.chartCache", { pct: percent(cacheRate, locale) }));
+
+  const showSecondaryRow =
+    secondaryFacts.length > 0 ||
+    compactions > 0 ||
+    retries > 0 ||
+    errors > 0 ||
+    recent.length >= 2;
+
+  return (
+    <View style={{ gap: space.sm, marginTop: space.xs }}>
+      {hasAnyTile ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+          {avgTps !== null ? (
+            <SubagentStatTile
+              colors={colors}
+              label={upper(t("subagents.stats.avgSpeed"), locale)}
+              value={avgTps.toFixed(1)}
+              unit="tok/s"
+              subtext={speedSubParts.length > 0 ? speedSubParts.join(" · ") : null}
+              compact={compact}
+            />
+          ) : null}
+          {cacheRate !== null ? (
+            <SubagentStatTile
+              colors={colors}
+              label={upper(t("subagents.stats.cacheHit"), locale)}
+              value={percent(cacheRate, locale)}
+              subtext={cacheSubtext}
+              valueColor={toneColor(colors, cacheHitTone(cacheRate))}
+              compact={compact}
+            />
+          ) : null}
+          {avgTtft !== null ? (
+            <SubagentStatTile
+              colors={colors}
+              label={upper(t("subagents.stats.avgTtft"), locale)}
+              value={formatLatencySeconds(avgTtft, locale)}
+              subtext={ttftSubtext}
+              compact={compact}
+            />
+          ) : null}
+          {modelSeconds > 0 || (toolSeconds !== null && toolSeconds > 0) ? (
+            <SubagentStatTile
+              colors={colors}
+              label={upper(t("subagents.stats.modelTime"), locale)}
+              value={formatDurationCompact(modelSeconds, locale)}
+              subtext={timeSubParts.length > 0 ? timeSubParts.join(" · ") : null}
+              compact={compact}
+            />
+          ) : null}
+        </View>
+      ) : null}
+
+      {showSecondaryRow ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
+          {secondaryFacts.length > 0 ? (
+            <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
+              {secondaryFacts.join(" · ")}
+            </Text>
+          ) : null}
+          {compactions > 0 ? (
+            <Badge colors={colors} tone="warning" label={t("subagents.stats.compactions", { count: compactions })} />
+          ) : null}
+          {retries > 0 ? (
+            <Badge colors={colors} tone="warning" label={t("subagents.stats.retries", { count: retries })} />
+          ) : null}
+          {errors > 0 ? (
+            <Badge colors={colors} tone="danger" label={t("subagents.stats.errors", { count: errors })} />
+          ) : null}
+          {recent.length >= 2 ? (
+            <>
+              <View style={{ flex: 1 }} />
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: chartOpen }}
+                onPress={() => setChartOpen((prev) => !prev)}
+                style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 2 }}
+              >
+                <Icon name={chartOpen ? "ChevronUp" : "ChevronDown"} size={13} color={colors.accent} />
+                <Text style={{ ...font.caption, fontWeight: "500", color: colors.accent }}>
+                  {chartOpen ? t("subagents.stats.hideTrend") : t("subagents.stats.showTrend")}
+                </Text>
+              </Pressable>
+            </>
+          ) : null}
+        </View>
+      ) : null}
+
+      {recent.length >= 2 && chartOpen ? (
+        <SpeedChart
+          colors={colors}
+          samples={recent}
+          title={upper(t("subagents.stats.trendTitle"), locale)}
+          summary={chartSummaryParts.length > 0 ? chartSummaryParts.join(" · ") : null}
+          speedLegend={t("bottom.speed.legendSpeed")}
+          cacheLegend={t("bottom.speed.legendCache")}
+        />
+      ) : null}
     </View>
   );
 }

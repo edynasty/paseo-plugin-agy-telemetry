@@ -12,7 +12,9 @@ import {
   type SubagentDetail,
   type SubagentList,
   type SubagentState,
+  type SubagentStats,
   type SubagentSummary,
+  type SubagentTelemetry,
   type TaskSnapshot,
   type TranscriptEntry,
 } from "../../shared/console/contracts";
@@ -722,7 +724,13 @@ async function listArtifacts(conversationId: string): Promise<SubagentArtifactIn
 
 export type ConversationCostLookup = (
   conversationId: string,
-) => Promise<{ cost: number | null; pricedRequests: number; unpricedRequests: number } | null>;
+) => Promise<{
+  cost: number | null;
+  pricedRequests: number;
+  unpricedRequests: number;
+  stats?: SubagentStats | null;
+  telemetry?: SubagentTelemetry | null;
+} | null>;
 
 interface CachedInboxFile {
   mtimeMs: number;
@@ -1231,6 +1239,7 @@ export class SubagentReader {
             estimatedCostUsd: costInfo.cost,
             pricedRequests: costInfo.pricedRequests,
             unpricedRequests: costInfo.unpricedRequests,
+            ...(costInfo.stats !== undefined ? { stats: costInfo.stats } : {}),
           }
         : {}),
     };
@@ -1663,10 +1672,11 @@ export class SubagentReader {
       return { summary: null, entries: [], report: null, artifacts: [], truncated: false, totalEntries: 0 };
     }
     const diskVerified = await hasDiskChildRecord(summary.parentId, subagentId);
-    const [log, inbox, artifacts] = await Promise.all([
+    const [log, inbox, artifacts, costInfo] = await Promise.all([
       this.rows(subagentId, summary.parentId, undefined, diskVerified),
       this.reports(summary.parentId),
       listArtifacts(subagentId),
+      this.costLookup ? this.costLookup(subagentId).catch(() => null) : Promise.resolve(null),
     ]);
     if ((await this.agents.conversationOf(paseo, agentId))?.conversationId !== list.conversationId) {
       return { summary: null, entries: [], report: null, artifacts: [], truncated: false, totalEntries: 0 };
@@ -1750,6 +1760,7 @@ export class SubagentReader {
       artifacts,
       truncated,
       totalEntries: entries.length,
+      telemetry: costInfo?.telemetry ?? null,
     };
   }
 

@@ -5,16 +5,20 @@ import os from "node:os";
 import { pathToFileURL } from "node:url";
 import {
   DAILY_HISTORY_DAYS,
+  MAX_RECENT_CALLS,
   REQUEST_FLAGS,
   SYSTEM_ACCOUNT_ID,
   UNATTRIBUTED_ACCOUNT_ID,
   isAntigravityProvider,
   type AgentTelemetry,
+  type CallSample,
   type ConversationRequestRow,
   type ConversationUsageDetail,
   type RequestFlag,
   type StatsRange,
   type StatsScope,
+  type SubagentStats,
+  type SubagentTelemetry,
   type TopConversation,
   type UsageDaily,
   type UsageStats,
@@ -27,9 +31,11 @@ import {
   type ModelRates,
 } from "../../shared/console/pricing";
 import {
+  computeTps,
   parseGenerationRecord,
   readStepRecordsIncremental,
   resolveConversationCalls,
+  windowForModel,
   type ParsedGeneration,
   type ResolvedConversationCall,
   type StepRecordsCache,
@@ -1099,10 +1105,23 @@ export class UsageStatsReader {
   async conversationCost(
     conversationId: string,
     customPricing: Readonly<Record<string, ModelRates>> = {},
-  ): Promise<{ cost: number | null; pricedRequests: number; unpricedRequests: number } | null> {
+  ): Promise<{
+    cost: number | null;
+    pricedRequests: number;
+    unpricedRequests: number;
+    stats: SubagentStats;
+    telemetry: SubagentTelemetry;
+  } | null> {
     const pricingSig = JSON.stringify(customPricing);
     const seen = new Set<string>();
+    const uniqueCalls: ResolvedConversationCall[] = [];
+    const seenToolSteps = new Map<number, number | null>();
+    let latestUsageGen: { at: number; order: number; used: number } | null = null;
+    let limit: number | null = null;
+    let windowSize: number | null = null;
+    let latestModel: string | null = null;
     let cost = 0, pricedRequests = 0, unpricedRequests = 0, found = false;
+
     for (const root of this.roots) {
       const file = path.join(root, "conversations", conversationId + ".db");
       const [stat, wal] = await Promise.all([fs.stat(file).catch(() => null), fs.stat(file + "-wal").catch(() => null)]);
@@ -1116,12 +1135,139 @@ export class UsageStatsReader {
         const key = requestKey(call);
         if (seen.has(key)) continue;
         seen.add(key);
+        uniqueCalls.push(call);
         const c = this.requestCost({ ...call, source: call, conversationId, isSubagent: false, origin: "cli" }, pricingSig, customPricing);
         if (c !== null) { cost += c; pricedRequests += 1; }
         else unpricedRequests += 1;
       }
+      for (const [stepIdx, step] of cache.steps.toolSteps) {
+        const existing = seenToolSteps.get(stepIdx);
+        if (existing === undefined || (existing === null && step.durationSeconds !== null)) {
+          seenToolSteps.set(stepIdx, step.durationSeconds);
+        }
+      }
+      for (const gen of cache.generations) {
+        if (gen.compactionCeiling) limit = gen.compactionCeiling;
+        if (gen.window) windowSize = gen.window;
+        if (gen.modelId) latestModel = gen.modelId;
+        const used = gen.input + gen.cached + gen.output;
+        if (used > 0) {
+          const at = (gen.responseId && cache.steps.started.get(gen.responseId)) || cache.fallback;
+          if (!latestUsageGen || at > latestUsageGen.at || (at === latestUsageGen.at && gen.idx >= latestUsageGen.order)) {
+            latestUsageGen = { at, order: gen.idx, used };
+          }
+        }
+      }
     }
-    return found ? { cost: pricedRequests > 0 ? cost : null, pricedRequests, unpricedRequests } : null;
+    if (!found) return null;
+
+    uniqueCalls.sort(
+      (a, b) =>
+        a.at - b.at ||
+        (a.kind === "call" ? 0 : 1) - (b.kind === "call" ? 0 : 1) ||
+        a.orderIndex - b.orderIndex,
+    );
+
+    let input = 0;
+    let cached = 0;
+    let thinkingTokens = 0;
+    let timedRequests = 0;
+    let timedOutput = 0;
+    let firstTokenSeconds = 0;
+    let generationSeconds = 0;
+    let peakTps: number | null = null;
+    let lastTps: number | null = null;
+    let errors = 0;
+    let retries = 0;
+    let compactions = 0;
+    const genCalls: ResolvedConversationCall[] = [];
+
+    for (const call of uniqueCalls) {
+      input += call.input;
+      cached += call.cached;
+      thinkingTokens += call.thinking;
+      if (call.kind === "compaction") {
+        if (call.isCompaction) compactions += 1;
+        continue;
+      }
+      genCalls.push(call);
+      timedRequests += 1;
+      firstTokenSeconds += call.firstTokenSeconds;
+      generationSeconds += call.generationSeconds;
+      timedOutput += call.output;
+      if (call.error) errors += 1;
+      retries += call.retries;
+      const tps = computeTps(call.output, call.firstTokenSeconds, call.generationSeconds);
+      if (tps !== null) {
+        if (peakTps === null || tps > peakTps) peakTps = tps;
+        lastTps = tps;
+      }
+    }
+
+    let toolSecondsSum = 0;
+    let hasToolDuration = false;
+    for (const durationSec of seenToolSteps.values()) {
+      if (durationSec !== null) {
+        toolSecondsSum += durationSec;
+        hasToolDuration = true;
+      }
+    }
+
+    const promptDenom = input + cached;
+    const avgTps = computeTps(timedOutput, firstTokenSeconds, generationSeconds);
+    const avgTtftSeconds = timedRequests > 0 ? firstTokenSeconds / timedRequests : null;
+    const cacheHitRate = promptDenom > 0 ? cached / promptDenom : null;
+
+    const recent: CallSample[] = genCalls.slice(-MAX_RECENT_CALLS).map((call) => {
+      const denom = call.input + call.cached;
+      return {
+        at: call.at,
+        model: call.modelId,
+        label: call.label,
+        input: call.input,
+        cached: call.cached,
+        output: call.output,
+        thinking: call.thinking,
+        firstTokenSeconds: call.firstTokenSeconds,
+        generationSeconds: call.generationSeconds,
+        tps: computeTps(call.output, call.firstTokenSeconds, call.generationSeconds),
+        cacheHit: denom > 0 ? call.cached / denom : null,
+      };
+    });
+
+    const stats: SubagentStats = {
+      requests: uniqueCalls.length,
+      timedRequests,
+      avgTps,
+      peakTps,
+      lastTps,
+      avgTtftSeconds,
+      cacheHitRate,
+      thinkingTokens,
+      errors,
+      retries,
+      compactions,
+      modelSeconds: firstTokenSeconds + generationSeconds,
+      toolSeconds: hasToolDuration ? toolSecondsSum : null,
+    };
+
+    const resolvedSize = limit ?? windowSize ?? windowForModel(latestModel);
+    const telemetry: SubagentTelemetry = {
+      ...stats,
+      firstTokenSeconds,
+      generationSeconds,
+      contextUsed: latestUsageGen?.used ?? null,
+      contextSize: resolvedSize,
+      recent,
+    };
+
+    return {
+      cost: pricedRequests > 0 ? cost : null,
+      pricedRequests,
+      unpricedRequests,
+      stats,
+      telemetry,
+    };
   }
 
   /** Audit the same deduplicated records, parent graph and quota boundaries as the dashboard. */

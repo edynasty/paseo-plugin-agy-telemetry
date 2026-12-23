@@ -1558,6 +1558,32 @@ export const setOrchestratorRpc = defineRpc({
 export const subagentStateSchema = z.enum(["running", "done", "stopped", "failed", "idle"]);
 export type SubagentState = z.infer<typeof subagentStateSchema>;
 
+export const subagentStatsSchema = z.object({
+  requests: z.number().int().nonnegative(),
+  timedRequests: z.number().int().nonnegative(),
+  avgTps: z.number().nonnegative().nullable(),
+  peakTps: z.number().nonnegative().nullable(),
+  lastTps: z.number().nonnegative().nullable(),
+  avgTtftSeconds: z.number().nonnegative().nullable(),
+  cacheHitRate: z.number().min(0).max(1).nullable(),
+  thinkingTokens: z.number().nonnegative(),
+  errors: z.number().int().nonnegative(),
+  retries: z.number().int().nonnegative(),
+  compactions: z.number().int().nonnegative(),
+  modelSeconds: z.number().nonnegative(),
+  toolSeconds: z.number().nonnegative().nullable(),
+});
+export type SubagentStats = z.infer<typeof subagentStatsSchema>;
+
+export const subagentTelemetrySchema = subagentStatsSchema.extend({
+  firstTokenSeconds: z.number().nonnegative(),
+  generationSeconds: z.number().nonnegative(),
+  contextUsed: z.number().int().nonnegative().nullable(),
+  contextSize: z.number().int().positive().nullable(),
+  recent: z.array(callSampleSchema).max(MAX_RECENT_CALLS),
+});
+export type SubagentTelemetry = z.infer<typeof subagentTelemetrySchema>;
+
 export const subagentSummarySchema = z.object({
   /** agy conversation id of the subagent. */
   id: z.string(),
@@ -1587,6 +1613,8 @@ export const subagentSummarySchema = z.object({
   estimatedCostUsd: z.number().nonnegative().nullable().optional(),
   pricedRequests: z.number().int().nonnegative().optional(),
   unpricedRequests: z.number().int().nonnegative().optional(),
+  /** Server-calculated throughput, TTFT, cache hit rate, and timing stats from the subagent DB. */
+  stats: subagentStatsSchema.nullable().optional(),
 });
 export type SubagentSummary = z.infer<typeof subagentSummarySchema>;
 
@@ -1651,6 +1679,8 @@ export const subagentDetailSchema = z.object({
   truncated: z.boolean(),
   /** Total transcript entries before truncation. */
   totalEntries: z.number().int().nonnegative().optional(),
+  /** Detailed per-subagent telemetry (recent samples, context usage, timing breakdown). */
+  telemetry: subagentTelemetrySchema.nullable().optional(),
 });
 export type SubagentDetail = z.infer<typeof subagentDetailSchema>;
 
