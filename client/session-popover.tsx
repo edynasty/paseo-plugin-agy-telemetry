@@ -330,8 +330,8 @@ function SessionStatsBody({
         {/* Actual backend response model */}
         {hasModel ? (
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingVertical: 3 }}>
-            <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>实际模型</Text>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1 }}>
+            <Text numberOfLines={1} style={{ fontSize: 13, color: colors.foregroundMuted, flexShrink: 0 }}>实际模型</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1, minWidth: 0 }}>
               {snap.variantSwitched ? (
                 <View
                   style={{

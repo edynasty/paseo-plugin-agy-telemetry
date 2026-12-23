@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +9,11 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { observeAgents } from "../client/agents";
 import { TelemetryStore } from "../client/store";
 import { sessionTelemetryBatchRpc } from "../shared/contracts";
-import { buildProviderTelemetrySnapshot, type SqliteModule } from "../server/adapters/builder";
+import {
+  buildProviderTelemetrySnapshot,
+  readJsonlIncremental,
+  type SqliteModule,
+} from "../server/adapters/builder";
 import { clearClaudeCache, readClaudeSessionTelemetry } from "../server/adapters/claude";
 import { clearCodexCache, readCodexSessionTelemetry } from "../server/adapters/codex";
 import { clearDevinCache, readDevinSessionTelemetry } from "../server/adapters/devin";
@@ -1974,6 +1978,192 @@ describe("multi-provider formatters, pricing & adapters", () => {
       assert.equal(orchSummary[0]?.requests, 2);
       assert.equal(orchSummary[0]?.thinkingTokens, 200);
       assert.equal(orchSummary[0]?.thinkingSharePct, 40);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("streams JSONL incrementally across chunk boundaries, UTF-8 splits, partial EOF lines, and truncation resets", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-tel-inc-jsonl-"));
+    try {
+      const logPath = join(dir, "stream.jsonl");
+      const seen: string[] = [];
+      const line1 = JSON.stringify({ seq: 1, text: "中文内容".repeat(300) });
+      const line2 = JSON.stringify({ seq: 2, text: "end-no-newline" });
+      writeFileSync(logPath, `${line1}\n{"seq":3,"partial":`);
+
+      const first = readJsonlIncremental(
+        logPath,
+        undefined,
+        () => ({ count: 0 }),
+        (state, line) => {
+          state.count += 1;
+          seen.push(line);
+        },
+        1024,
+      );
+      assert.ok(first);
+      assert.equal(first.state.count, 1);
+      assert.equal(seen[0], line1);
+
+      // Finish line 3 and append line 2 without trailing newline
+      appendFileSync(logPath, `true}\n${line2}`);
+      const second = readJsonlIncremental(
+        logPath,
+        first,
+        () => ({ count: 0 }),
+        (state, line) => {
+          state.count += 1;
+          seen.push(line);
+        },
+        1024,
+      );
+      assert.ok(second);
+      assert.equal(second.state.count, 3);
+      assert.equal(seen.length, 3);
+      assert.equal(seen[1], '{"seq":3,"partial":true}');
+      assert.equal(seen[2], line2);
+
+      // Cache hit returns identical object when unchanged
+      const third = readJsonlIncremental(
+        logPath,
+        second,
+        () => ({ count: 0 }),
+        (state) => {
+          state.count += 1;
+        },
+        1024,
+      );
+      assert.equal(third, second);
+
+      // Truncate / shrink resets state cleanly
+      writeFileSync(logPath, `${JSON.stringify({ seq: 99 })}\n`);
+      const reset = readJsonlIncremental(
+        logPath,
+        second,
+        () => ({ count: 0 }),
+        (state) => {
+          state.count += 1;
+        },
+        1024,
+      );
+      assert.ok(reset);
+      assert.equal(reset.state.count, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("accumulates OMP telemetry incrementally with large toolResult fast-path and suppresses multi-turn fallback speed", () => {
+    clearOmpCache();
+    clearTurnTracker();
+    const { sqlite, openWritable } = createTestSqlite();
+    const dir = mkdtempSync(join(tmpdir(), "agy-tel-omp-inc-"));
+    try {
+      const ompPath = join(dir, "2026-12-23T00-00-00-000Z_inc-session.jsonl");
+      const userLine = JSON.stringify({
+        type: "message",
+        timestamp: "2026-12-23T00:00:00.000Z",
+        message: { role: "user", content: "hi" },
+      });
+      const asst1 = JSON.stringify({
+        type: "message",
+        id: "a1",
+        timestamp: "2026-12-23T00:00:10.000Z",
+        message: {
+          role: "assistant",
+          model: "combo/claude-opus-5-6",
+          duration: 10_000,
+          ttft: 1_000,
+          usage: { input: 10, cacheWrite: 90, cacheRead: 900, output: 1000, cost: { total: 0.25 } },
+        },
+      });
+      writeFileSync(ompPath, `${userLine}\n${asst1}\n`);
+
+      const snap1 = readOmpSessionTelemetry({
+        agentId: "omp-inc",
+        sessionId: "inc-session",
+        nativeHandle: ompPath,
+        provider: "omp",
+        model: "local-anthropic/combo/claude-opus-5-6",
+        pricingMode: "promo",
+      });
+      assert.ok(snap1);
+      assert.equal(snap1.requests, 1);
+      assert.equal(snap1.totalTokens, 2000);
+      assert.equal(snap1.toolCount, 0);
+
+      // Append a >8KB toolResult and a second assistant generation
+      const largeToolResult = JSON.stringify({
+        type: "message",
+        timestamp: "2026-12-23T00:00:13.000Z",
+        message: {
+          role: "toolResult",
+          timestamp: "2026-12-23T00:00:13.000Z",
+          content: [{ type: "text", text: "x".repeat(12_000) }],
+        },
+      });
+      const asst2 = JSON.stringify({
+        type: "message",
+        id: "a2",
+        timestamp: "2026-12-23T00:00:25.000Z",
+        message: {
+          role: "assistant",
+          model: "combo/claude-opus-5-6",
+          duration: 12_000,
+          ttft: 2_000,
+          completedAt: "2026-12-23T00:00:25.000Z",
+          usage: { input: 20, cacheWrite: 80, cacheRead: 1900, output: 1500, cost: { total: 0.35 } },
+        },
+      });
+      appendFileSync(ompPath, `${largeToolResult}\n${asst2}`);
+
+      const snap2 = readOmpSessionTelemetry({
+        agentId: "omp-inc",
+        sessionId: "inc-session",
+        nativeHandle: ompPath,
+        provider: "omp",
+        model: "local-anthropic/combo/claude-opus-5-6",
+        pricingMode: "promo",
+      });
+      assert.ok(snap2);
+      assert.equal(snap2.requests, 2);
+      assert.equal(snap2.toolCount, 1);
+      assert.equal(snap2.toolTimeMs, 3_000);
+      assert.equal(snap2.totalTokens, 5500);
+      assert.ok(Math.abs((snap2.costUsd ?? 0) - 0.6) < 1e-6);
+      // Streaming avg: (1000 + 1500) / (9 + 10) = 131.6 tok/s
+      assert.ok(snap2.avgTps != null && snap2.avgTps > 125 && snap2.avgTps < 140);
+
+      // Multi-turn Paseo fallback must NOT fabricate avgTps/latestTps from summed wall time
+      const paseoDbPath = join(dir, "paseo-multi.db");
+      const pDb = openWritable(paseoDbPath);
+      pDb.exec(`
+        CREATE TABLE timeline_scopes (id INTEGER PRIMARY KEY, agent_id TEXT, subagent_id TEXT);
+        CREATE TABLE timeline_rows (scope_id INTEGER, seq_start INTEGER, retired_by INTEGER, item_type TEXT, turn_id TEXT, row TEXT);
+      `);
+      pDb.prepare("INSERT INTO timeline_scopes VALUES (?, ?, ?)").run(1, "omp-fallback-multi", null);
+      pDb.prepare("INSERT INTO timeline_rows VALUES (?, ?, ?, ?, ?, ?)").run(1, 0, null, "user_message", "t1", JSON.stringify({ timestamp: "2026-12-23T00:00:00.000Z" }));
+      pDb.prepare("INSERT INTO timeline_rows VALUES (?, ?, ?, ?, ?, ?)").run(1, 1, null, "assistant_message", "t1", JSON.stringify({ timestamp: "2026-12-23T00:10:00.000Z" }));
+      pDb.prepare("INSERT INTO timeline_rows VALUES (?, ?, ?, ?, ?, ?)").run(1, 2, null, "user_message", "t2", JSON.stringify({ timestamp: "2026-12-23T00:11:00.000Z" }));
+      pDb.prepare("INSERT INTO timeline_rows VALUES (?, ?, ?, ?, ?, ?)").run(1, 3, null, "assistant_message", "t2", JSON.stringify({ timestamp: "2026-12-23T00:21:00.000Z" }));
+      pDb.close();
+
+      const fb = readPaseoFallbackTelemetry({
+        agentId: "omp-fallback-multi",
+        provider: "omp",
+        model: "local-anthropic/combo/claude-opus-5-6",
+        lastUsage: { inputTokens: 100, cachedInputTokens: 4_000_000, outputTokens: 33_900, totalCostUsd: 2.68 },
+        pricingMode: "promo",
+        dbPath: paseoDbPath,
+        sqlite,
+      });
+      assert.ok(fb);
+      assert.equal(fb.turnCount, 2);
+      assert.equal(fb.avgTps, null);
+      assert.equal(fb.latestTps, null);
+      assert.equal(fb.peakTps, null);
+      assert.equal(fb.modelTimeMs, 1_200_000);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

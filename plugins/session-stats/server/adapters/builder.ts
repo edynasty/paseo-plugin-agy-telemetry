@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, statSync } from "node:fs";
+import { closeSync, lstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import {
   extractEffortFromModel,
   normalizeEffort,
@@ -256,6 +256,162 @@ export function readLinesSyncBounded(filePath: string, maxBytes = MAX_TEXT_LOG_B
   } catch {
     return null;
   }
+}
+
+export interface IncrementalJsonlCursor {
+  ino: number;
+  dev: number;
+  offset: number;
+  size: number;
+  mtimeMs: number;
+}
+
+export interface IncrementalJsonlEntry<S> {
+  cursor: IncrementalJsonlCursor;
+  state: S;
+}
+
+const DEFAULT_JSONL_CHUNK_BYTES = 4 * 1024 * 1024;
+const MAX_SINGLE_JSONL_LINE_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Incrementally streams JSONL records from arbitrary-sized files using byte
+ * offsets, raw-Buffer newline splitting (safe for multi-byte UTF-8 across chunk
+ * boundaries), bounded line buffers, and safe handling of EOF partial lines.
+ */
+export function readJsonlIncremental<S>(
+  filePath: string,
+  prev: IncrementalJsonlEntry<S> | undefined,
+  createState: () => S,
+  onLine: (state: S, line: string) => void,
+  chunkBytes = DEFAULT_JSONL_CHUNK_BYTES,
+): IncrementalJsonlEntry<S> | null {
+  let st;
+  try {
+    st = statSync(filePath);
+    if (!st.isFile()) return null;
+  } catch {
+    return null;
+  }
+
+  const mtimeMs = Math.round(st.mtimeMs);
+  if (
+    prev &&
+    prev.cursor.ino === st.ino &&
+    prev.cursor.dev === st.dev &&
+    prev.cursor.size === st.size &&
+    prev.cursor.mtimeMs === mtimeMs
+  ) {
+    return prev;
+  }
+
+  const reset =
+    !prev ||
+    prev.cursor.ino !== st.ino ||
+    prev.cursor.dev !== st.dev ||
+    st.size < prev.cursor.offset;
+  const state = reset ? createState() : prev.state;
+  const startOffset = reset ? 0 : prev.cursor.offset;
+
+  let pos = startOffset;
+  let committedOffset = startOffset;
+  let pendingChunks: Buffer[] = [];
+  let pendingBytes = 0;
+  let skipOversized = false;
+
+  if (pos < st.size) {
+    let fd: number | null = null;
+    try {
+      fd = openSync(filePath, "r");
+      const safeChunk = Math.max(1024, chunkBytes);
+      const buf = Buffer.allocUnsafe(Math.min(safeChunk, st.size - pos));
+      while (pos < st.size) {
+        const toRead = Math.min(buf.length, st.size - pos);
+        const bytesRead = readSync(fd, buf, 0, toRead, pos);
+        if (bytesRead <= 0) break;
+
+        let segStart = 0;
+        while (segStart < bytesRead) {
+          const nl = buf.indexOf(0x0a, segStart);
+          if (nl === -1 || nl >= bytesRead) break;
+
+          if (!skipOversized) {
+            const segLen = nl - segStart;
+            if (pendingBytes + segLen <= MAX_SINGLE_JSONL_LINE_BYTES) {
+              let lineBuf: Buffer;
+              if (pendingChunks.length === 0) {
+                lineBuf = buf.subarray(segStart, nl);
+              } else {
+                pendingChunks.push(buf.subarray(segStart, nl));
+                lineBuf = Buffer.concat(pendingChunks);
+              }
+              const trimmedEnd =
+                lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d
+                  ? lineBuf.length - 1
+                  : lineBuf.length;
+              if (trimmedEnd > 0) {
+                onLine(state, lineBuf.toString("utf8", 0, trimmedEnd));
+              }
+            }
+          }
+          pendingChunks = [];
+          pendingBytes = 0;
+          skipOversized = false;
+          committedOffset = pos + nl + 1;
+          segStart = nl + 1;
+        }
+
+        if (segStart < bytesRead && !skipOversized) {
+          const remLen = bytesRead - segStart;
+          if (pendingBytes + remLen > MAX_SINGLE_JSONL_LINE_BYTES) {
+            skipOversized = true;
+            pendingChunks = [];
+            pendingBytes = 0;
+          } else {
+            pendingChunks.push(Buffer.from(buf.subarray(segStart, bytesRead)));
+            pendingBytes += remLen;
+          }
+        }
+        pos += bytesRead;
+      }
+    } catch {
+      return reset ? null : prev;
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
+  if (pendingBytes > 0 && !skipOversized) {
+    const tail = Buffer.concat(pendingChunks).toString("utf8").trim();
+    if (!tail) {
+      committedOffset = pos;
+    } else {
+      try {
+        JSON.parse(tail);
+        onLine(state, tail);
+        committedOffset = pos;
+      } catch {
+        // Live writer mid-flush: keep committedOffset before the partial line.
+      }
+    }
+  }
+
+  return {
+    cursor: {
+      ino: st.ino,
+      dev: st.dev,
+      offset: committedOffset,
+      size: st.size,
+      mtimeMs,
+    },
+    state,
+  };
 }
 
 export function buildProviderTelemetrySnapshot(data: ProviderSessionData): SessionTelemetrySnapshot {

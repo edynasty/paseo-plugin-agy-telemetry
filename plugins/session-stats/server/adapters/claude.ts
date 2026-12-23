@@ -6,20 +6,23 @@ import type { PricingMode } from "../../shared/pricing";
 import {
   buildProviderTelemetrySnapshot,
   createBoundedCache,
-  getFileStamp,
   parseIsoOrEpochMs,
-  readLinesSyncBounded,
+  readJsonlIncremental,
   toFiniteNumber,
+  type IncrementalJsonlEntry,
   type NormalizedGeneration,
 } from "./builder";
 
-interface ClaudeParsedSession {
+interface ClaudeIncrementalState {
   turnCount: number;
   stepCount: number;
   toolCount: number;
   compactionCount: number;
-  model: string;
-  generations: NormalizedGeneration[];
+  currentModel: string;
+  lastTriggerMs: number | null;
+  lineSeq: number;
+  seenToolUseIds: Set<string>;
+  assistants: Map<string, AssistantAccumulator>;
 }
 
 interface AssistantAccumulator {
@@ -30,7 +33,7 @@ interface AssistantAccumulator {
   triggerBeforeStartMs: number | null;
 }
 
-const sessionCache = createBoundedCache<ClaudeParsedSession>(128);
+const sessionCache = createBoundedCache<IncrementalJsonlEntry<ClaudeIncrementalState>>(128);
 const dirIndexCache = new Map<string, { expiresAt: number; files: Map<string, string> }>();
 
 export function clearClaudeCache(): void {
@@ -106,121 +109,143 @@ function isToolResultOnlyUserMessage(msg: Record<string, unknown> | null): boole
   );
 }
 
-function parseClaudeSessionFile(filePath: string, fallbackModel: string): ClaudeParsedSession | null {
-  const fileInfo = getFileStamp(filePath);
-  if (!fileInfo) return null;
-  const cacheKey = `${filePath}|${fileInfo.stamp}`;
-  const cached = sessionCache.get(cacheKey);
-  if (cached) return cached;
-
-  const lines = readLinesSyncBounded(filePath);
-  if (!lines) return null;
-
-  let turnCount = 0;
-  let stepCount = 0;
-  let toolCount = 0;
-  let compactionCount = 0;
-  let currentModel = fallbackModel;
-  let lastTriggerMs: number | null = null;
-  const seenToolUseIds = new Set<string>();
-  const assistants = new Map<string, AssistantAccumulator>();
-
-  for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i]?.trim();
-    if (!raw) continue;
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(raw) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-
-    const type = String(entry.type || "");
-    const ts = parseIsoOrEpochMs(entry.timestamp);
-    const msg =
-      entry.message && typeof entry.message === "object"
-        ? (entry.message as Record<string, unknown>)
-        : null;
-
-    if (type === "system" && entry.subtype === "compact_boundary") {
-      compactionCount += 1;
-      continue;
-    }
-
-    if (type === "user" && msg) {
-      stepCount += 1;
-      if (!isToolResultOnlyUserMessage(msg)) {
-        turnCount += 1;
+function parseClaudeSessionFile(filePath: string, fallbackModel: string): ClaudeIncrementalState | null {
+  const next = readJsonlIncremental<ClaudeIncrementalState>(
+    filePath,
+    sessionCache.get(filePath),
+    () => ({
+      turnCount: 0,
+      stepCount: 0,
+      toolCount: 0,
+      compactionCount: 0,
+      currentModel: "",
+      lastTriggerMs: null,
+      lineSeq: 0,
+      seenToolUseIds: new Set<string>(),
+      assistants: new Map<string, AssistantAccumulator>(),
+    }),
+    (state, rawLine) => {
+      const raw = rawLine.trim();
+      if (!raw) return;
+      const lineIdx = state.lineSeq++;
+      let entry: Record<string, unknown>;
+      try {
+        entry = JSON.parse(raw) as Record<string, unknown>;
+      } catch {
+        return;
       }
-      if (ts != null) lastTriggerMs = ts;
-      continue;
-    }
 
-    if (type !== "assistant" || !msg) continue;
-    stepCount += 1;
+      const type = String(entry.type || "");
+      const ts = parseIsoOrEpochMs(entry.timestamp);
+      const msg =
+        entry.message && typeof entry.message === "object"
+          ? (entry.message as Record<string, unknown>)
+          : null;
 
-    const content = Array.isArray(msg.content) ? msg.content : [];
-    for (const block of content) {
-      if (block && typeof block === "object" && (block as Record<string, unknown>).type === "tool_use") {
-        const toolId = String((block as Record<string, unknown>).id || "");
-        if (!toolId || !seenToolUseIds.has(toolId)) {
-          if (toolId) seenToolUseIds.add(toolId);
-          toolCount += 1;
+      if (type === "system" && entry.subtype === "compact_boundary") {
+        state.compactionCount += 1;
+        return;
+      }
+
+      if (type === "user" && msg) {
+        state.stepCount += 1;
+        if (!isToolResultOnlyUserMessage(msg)) {
+          state.turnCount += 1;
+        }
+        if (ts != null) state.lastTriggerMs = ts;
+        return;
+      }
+
+      if (type !== "assistant" || !msg) return;
+      state.stepCount += 1;
+
+      const content = Array.isArray(msg.content) ? msg.content : [];
+      for (const block of content) {
+        if (block && typeof block === "object" && (block as Record<string, unknown>).type === "tool_use") {
+          const toolId = String((block as Record<string, unknown>).id || "");
+          if (!toolId || !state.seenToolUseIds.has(toolId)) {
+            if (toolId) state.seenToolUseIds.add(toolId);
+            state.toolCount += 1;
+          }
         }
       }
-    }
 
-    const usage =
-      msg.usage && typeof msg.usage === "object"
-        ? (msg.usage as Record<string, unknown>)
-        : null;
-    if (!usage) continue;
+      const usage =
+        msg.usage && typeof msg.usage === "object"
+          ? (msg.usage as Record<string, unknown>)
+          : null;
+      if (!usage) return;
 
-    const msgKey = String(msg.id || entry.requestId || entry.uuid || `line-${i}`);
-    const modelName = String(msg.model || "").trim() || currentModel || fallbackModel || "Unknown";
-    if (msg.model && typeof msg.model === "string") {
-      currentModel = msg.model.trim();
-    }
+      const msgKey = String(msg.id || entry.requestId || entry.uuid || `line-${lineIdx}`);
+      const modelName = String(msg.model || "").trim() || state.currentModel || fallbackModel || "Unknown";
+      if (msg.model && typeof msg.model === "string") {
+        state.currentModel = msg.model.trim();
+      }
 
-    const inputRaw = toFiniteNumber(usage.input_tokens);
-    const cacheCreate = toFiniteNumber(usage.cache_creation_input_tokens);
-    const cacheRead = toFiniteNumber(usage.cache_read_input_tokens);
-    const output = toFiniteNumber(usage.output_tokens);
-    const stopBonus = msg.stop_reason != null ? 1 : 0;
-    const score = output * 10 + stopBonus;
+      const inputRaw = toFiniteNumber(usage.input_tokens);
+      const cacheCreate = toFiniteNumber(usage.cache_creation_input_tokens);
+      const cacheRead = toFiniteNumber(usage.cache_read_input_tokens);
+      const output = toFiniteNumber(usage.output_tokens);
+      const stopBonus = msg.stop_reason != null ? 1 : 0;
+      const score = output * 10 + stopBonus;
 
-    const existing = assistants.get(msgKey);
-    const firstTs = existing ? (existing.firstTs ?? ts) : ts;
-    const lastTs = ts ?? existing?.lastTs ?? null;
-    const triggerBefore = existing ? existing.triggerBeforeStartMs : lastTriggerMs;
+      const existing = state.assistants.get(msgKey);
+      const firstTs = existing ? (existing.firstTs ?? ts) : ts;
+      const lastTs = ts ?? existing?.lastTs ?? null;
+      const triggerBefore = existing ? existing.triggerBeforeStartMs : state.lastTriggerMs;
 
-    if (!existing || score >= existing.score) {
-      assistants.set(msgKey, {
-        firstTs,
-        lastTs,
-        triggerBeforeStartMs: triggerBefore,
-        score,
-        gen: {
-          id: msgKey,
-          timestampMs: lastTs ?? firstTs,
-          requestedModel: modelName,
-          responseModel: modelName,
-          inputTokens: inputRaw + cacheCreate,
-          cacheReadTokens: cacheRead,
-          outputTokens: output,
-          status: entry.isApiErrorMessage ? "error" : "success",
-        },
-      });
-    } else {
-      existing.lastTs = lastTs;
-      existing.gen.timestampMs = lastTs ?? existing.firstTs;
-    }
+      if (!existing || score >= existing.score) {
+        state.assistants.set(msgKey, {
+          firstTs,
+          lastTs,
+          triggerBeforeStartMs: triggerBefore,
+          score,
+          gen: {
+            id: msgKey,
+            timestampMs: lastTs ?? firstTs,
+            requestedModel: modelName,
+            responseModel: modelName,
+            inputTokens: inputRaw + cacheCreate,
+            cacheReadTokens: cacheRead,
+            outputTokens: output,
+            status: entry.isApiErrorMessage ? "error" : "success",
+          },
+        });
+      } else {
+        existing.lastTs = lastTs;
+        existing.gen.timestampMs = lastTs ?? existing.firstTs;
+      }
 
-    if (lastTs != null) lastTriggerMs = lastTs;
-  }
+      if (lastTs != null) state.lastTriggerMs = lastTs;
+    },
+  );
+  if (!next) return null;
+  sessionCache.set(filePath, next);
+  return next.state;
+}
+
+export function readClaudeSessionTelemetry(input: {
+  agentId: string;
+  sessionId: string | null;
+  nativeHandle: string | null;
+  model: string | null;
+  effort?: string | null;
+  pricingMode: PricingMode;
+  searchDirs?: readonly string[];
+}): SessionTelemetrySnapshot | null {
+  const filePath = locateClaudeSessionFile(
+    input.sessionId,
+    input.nativeHandle,
+    input.searchDirs,
+  );
+  if (!filePath) return null;
+
+  const fallbackModel = String(input.model || "").trim() || "Unknown";
+  const parsed = parseClaudeSessionFile(filePath, fallbackModel);
+  if (!parsed || (parsed.assistants.size === 0 && parsed.turnCount === 0)) return null;
 
   const generations: NormalizedGeneration[] = [];
-  for (const acc of assistants.values()) {
+  for (const acc of parsed.assistants.values()) {
     let durationMs: number | null = null;
     let streamingMs: number | null = null;
     let ttftMs: number | null = null;
@@ -250,38 +275,6 @@ function parseClaudeSessionFile(filePath: string, fallbackModel: string): Claude
     });
   }
 
-  const parsed: ClaudeParsedSession = {
-    turnCount,
-    stepCount,
-    toolCount,
-    compactionCount,
-    model: currentModel || fallbackModel,
-    generations,
-  };
-  sessionCache.set(cacheKey, parsed);
-  return parsed;
-}
-
-export function readClaudeSessionTelemetry(input: {
-  agentId: string;
-  sessionId: string | null;
-  nativeHandle: string | null;
-  model: string | null;
-  effort?: string | null;
-  pricingMode: PricingMode;
-  searchDirs?: readonly string[];
-}): SessionTelemetrySnapshot | null {
-  const filePath = locateClaudeSessionFile(
-    input.sessionId,
-    input.nativeHandle,
-    input.searchDirs,
-  );
-  if (!filePath) return null;
-
-  const fallbackModel = String(input.model || "").trim() || "Unknown";
-  const parsed = parseClaudeSessionFile(filePath, fallbackModel);
-  if (!parsed || (parsed.generations.length === 0 && parsed.turnCount === 0)) return null;
-
   return buildProviderTelemetrySnapshot({
     agentId: input.agentId,
     conversationId: input.sessionId || input.nativeHandle || filePath,
@@ -289,14 +282,14 @@ export function readClaudeSessionTelemetry(input: {
     source: "claude",
     telemetryTier: "standard",
     supportsDashboard: false,
-    requestedModel: parsed.model || fallbackModel,
+    requestedModel: parsed.currentModel || fallbackModel,
     fallbackEffort: input.effort,
-    turnCount: Math.max(parsed.turnCount, parsed.generations.length > 0 ? 1 : 0),
+    turnCount: Math.max(parsed.turnCount, generations.length > 0 ? 1 : 0),
     stepCount: parsed.stepCount,
     toolCount: parsed.toolCount,
     toolTimeMs: null,
     compactionCount: parsed.compactionCount,
-    generations: parsed.generations,
+    generations,
     pricingMode: input.pricingMode,
   });
 }

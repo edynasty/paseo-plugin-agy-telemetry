@@ -244,7 +244,7 @@ export function readPaseoFallbackTelemetry(input: {
       inputTokens: nonCachedIn,
       cacheReadTokens: cacheRead,
       outputTokens: outTok,
-      durationMs: modelTimeMs,
+      durationMs: turnCount <= 1 ? modelTimeMs : null,
       costUsd: toPositiveNumber(u?.totalCostUsd),
       status: stats && stats.errorCount > 0 ? "error" : "success",
       contextUsedTokens: contextUsed,

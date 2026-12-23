@@ -7,27 +7,34 @@ import type { PricingMode } from "../../shared/pricing";
 import {
   buildProviderTelemetrySnapshot,
   createBoundedCache,
-  getFileStamp,
   mergeIntervalsDuration,
   parseIsoOrEpochMs,
-  readLinesSyncBounded,
+  readJsonlIncremental,
   toFiniteNumber,
   toPositiveNumber,
+  type IncrementalJsonlEntry,
   type NormalizedGeneration,
 } from "./builder";
 
-interface CodexParsedSession {
-  turnCount: number;
+interface CodexIncrementalState {
+  taskTurnCount: number;
+  userMsgTurnCount: number;
   stepCount: number;
   toolCount: number;
   compactionCount: number;
-  model: string;
+  currentModel: string;
+  currentEffort: string;
   modelContextWindow: number | null;
-  toolTimeMs: number | null;
-  generations: NormalizedGeneration[];
+  lastTriggerMs: number | null;
+  lastFallbackTotalTokens: number;
+  toolCallStarts: Map<string, number>;
+  toolIntervals: Array<[number, number]>;
+  seenResponseIds: Set<string>;
+  usageRecordGens: NormalizedGeneration[];
+  tokenCountFallbackGens: NormalizedGeneration[];
 }
 
-const sessionCache = createBoundedCache<CodexParsedSession>(128);
+const sessionCache = createBoundedCache<IncrementalJsonlEntry<CodexIncrementalState>>(128);
 const dirIndexCache = new Map<string, { expiresAt: number; files: string[] }>();
 
 export function clearCodexCache(): void {
@@ -78,220 +85,204 @@ export function locateCodexSessionFile(
   return files.find((p) => p.includes(threadId)) ?? null;
 }
 
-function parseCodexSessionFile(filePath: string, fallbackModel: string): CodexParsedSession | null {
-  const fileInfo = getFileStamp(filePath);
-  if (!fileInfo) return null;
-  const cacheKey = `${filePath}|${fileInfo.stamp}`;
-  const cached = sessionCache.get(cacheKey);
-  if (cached) return cached;
+function parseCodexSessionFile(filePath: string, fallbackModel: string): CodexIncrementalState | null {
+  const next = readJsonlIncremental<CodexIncrementalState>(
+    filePath,
+    sessionCache.get(filePath),
+    () => ({
+      taskTurnCount: 0,
+      userMsgTurnCount: 0,
+      stepCount: 0,
+      toolCount: 0,
+      compactionCount: 0,
+      currentModel: "",
+      currentEffort: "",
+      modelContextWindow: null,
+      lastTriggerMs: null,
+      lastFallbackTotalTokens: -1,
+      toolCallStarts: new Map<string, number>(),
+      toolIntervals: [],
+      seenResponseIds: new Set<string>(),
+      usageRecordGens: [],
+      tokenCountFallbackGens: [],
+    }),
+    (state, rawLine) => {
+      const raw = rawLine.trim();
+      if (!raw) return;
+      let entry: Record<string, unknown>;
+      try {
+        entry = JSON.parse(raw) as Record<string, unknown>;
+      } catch {
+        return;
+      }
 
-  const lines = readLinesSyncBounded(filePath);
-  if (!lines) return null;
-
-  let taskTurnCount = 0;
-  let userMsgTurnCount = 0;
-  let stepCount = 0;
-  let toolCount = 0;
-  let compactionCount = 0;
-  let currentModel = fallbackModel;
-  let currentEffort = "";
-  let modelContextWindow: number | null = null;
-  let lastTriggerMs: number | null = null;
-  let lastFallbackTotalTokens = -1;
-
-  const toolCallStarts = new Map<string, number>();
-  const toolIntervals: Array<[number, number]> = [];
-  const seenResponseIds = new Set<string>();
-  const usageRecordGens: NormalizedGeneration[] = [];
-  const tokenCountFallbackGens: NormalizedGeneration[] = [];
-
-  for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i]?.trim();
-    if (!raw) continue;
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(raw) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-
-    const type = String(entry.type || "");
-    const payload =
-      entry.payload && typeof entry.payload === "object"
-        ? (entry.payload as Record<string, unknown>)
-        : null;
-    const ts = parseIsoOrEpochMs(entry.timestamp);
-
-    if (type === "session_meta" || type === "turn_context") {
-      const m = typeof payload?.model === "string" ? payload.model.trim() : "";
-      if (m) currentModel = m;
-      const collab =
-        payload?.collaboration_mode && typeof payload.collaboration_mode === "object"
-          ? (payload.collaboration_mode as { settings?: Record<string, unknown> })
+      const type = String(entry.type || "");
+      const payload =
+        entry.payload && typeof entry.payload === "object"
+          ? (entry.payload as Record<string, unknown>)
           : null;
-      const rawEffort =
-        typeof payload?.effort === "string"
-          ? payload.effort
-          : typeof collab?.settings?.reasoning_effort === "string"
-            ? collab.settings.reasoning_effort
-            : "";
-      const normEffort = normalizeEffort(rawEffort);
-      if (normEffort) currentEffort = normEffort;
-      if (type === "turn_context" && ts != null) lastTriggerMs = ts;
-      continue;
-    }
+      const ts = parseIsoOrEpochMs(entry.timestamp);
 
-    if (type === "compacted") {
-      compactionCount += 1;
-      continue;
-    }
+      if (type === "session_meta" || type === "turn_context") {
+        const m = typeof payload?.model === "string" ? payload.model.trim() : "";
+        if (m) state.currentModel = m;
+        const collab =
+          payload?.collaboration_mode && typeof payload.collaboration_mode === "object"
+            ? (payload.collaboration_mode as { settings?: Record<string, unknown> })
+            : null;
+        const rawEffort =
+          typeof payload?.effort === "string"
+            ? payload.effort
+            : typeof collab?.settings?.reasoning_effort === "string"
+              ? collab.settings.reasoning_effort
+              : "";
+        const normEffort = normalizeEffort(rawEffort);
+        if (normEffort) state.currentEffort = normEffort;
+        if (type === "turn_context" && ts != null) state.lastTriggerMs = ts;
+        return;
+      }
 
-    if (type === "response_item" && payload) {
-      stepCount += 1;
-      const pType = String(payload.type || "");
-      const callId = typeof payload.call_id === "string" ? payload.call_id : "";
-      if (pType === "function_call" || pType === "custom_tool_call") {
-        toolCount += 1;
-        if (callId && ts != null) toolCallStarts.set(callId, ts);
-      } else if (pType === "function_call_output" || pType === "custom_tool_call_output") {
-        if (callId && ts != null) {
-          const start = toolCallStarts.get(callId);
-          if (start != null && ts > start) {
-            toolIntervals.push([start, ts]);
+      if (type === "compacted") {
+        state.compactionCount += 1;
+        return;
+      }
+
+      if (type === "response_item" && payload) {
+        state.stepCount += 1;
+        const pType = String(payload.type || "");
+        const callId = typeof payload.call_id === "string" ? payload.call_id : "";
+        if (pType === "function_call" || pType === "custom_tool_call") {
+          state.toolCount += 1;
+          if (callId && ts != null) state.toolCallStarts.set(callId, ts);
+        } else if (pType === "function_call_output" || pType === "custom_tool_call_output") {
+          if (callId && ts != null) {
+            const start = state.toolCallStarts.get(callId);
+            if (start != null && ts > start) {
+              state.toolIntervals.push([start, ts]);
+            }
+            state.toolCallStarts.delete(callId);
           }
-          toolCallStarts.delete(callId);
+          if (ts != null) state.lastTriggerMs = ts;
+        } else if (pType === "message" && payload.role === "user" && ts != null) {
+          state.lastTriggerMs = ts;
         }
-        if (ts != null) lastTriggerMs = ts;
-      } else if (pType === "message" && payload.role === "user" && ts != null) {
-        lastTriggerMs = ts;
+        return;
       }
-      continue;
-    }
 
-    if (type === "event_msg" && payload) {
-      const pType = String(payload.type || "");
-      if (pType === "task_started") {
-        taskTurnCount += 1;
-        if (ts != null) lastTriggerMs = ts;
-        continue;
+      if (type === "event_msg" && payload) {
+        const pType = String(payload.type || "");
+        if (pType === "task_started") {
+          state.taskTurnCount += 1;
+          if (ts != null) state.lastTriggerMs = ts;
+          return;
+        }
+        if (pType === "user_message") {
+          state.userMsgTurnCount += 1;
+          state.stepCount += 1;
+          if (ts != null) state.lastTriggerMs = ts;
+          return;
+        }
+        if (pType === "token_count") {
+          const info =
+            payload.info && typeof payload.info === "object"
+              ? (payload.info as Record<string, unknown>)
+              : null;
+          if (!info) return;
+          const win = toPositiveNumber(info.model_context_window);
+          if (win != null) state.modelContextWindow = win;
+
+          const totalUsage =
+            info.total_token_usage && typeof info.total_token_usage === "object"
+              ? (info.total_token_usage as Record<string, unknown>)
+              : null;
+          const lastUsage =
+            info.last_token_usage && typeof info.last_token_usage === "object"
+              ? (info.last_token_usage as Record<string, unknown>)
+              : null;
+          const cumTotal = toFiniteNumber(totalUsage?.total_tokens);
+          if (cumTotal <= state.lastFallbackTotalTokens || !lastUsage) return;
+          const lastTotal = toFiniteNumber(lastUsage.total_tokens);
+          if (lastTotal <= 0) return;
+          state.lastFallbackTotalTokens = cumTotal;
+
+          const rawIn = toFiniteNumber(lastUsage.input_tokens);
+          const cacheRead = toFiniteNumber(lastUsage.cached_input_tokens);
+          const cacheWrite = toFiniteNumber(lastUsage.cache_write_input_tokens);
+          const output = toFiniteNumber(lastUsage.output_tokens);
+          const reasoning = toFiniteNumber(lastUsage.reasoning_output_tokens);
+          const durationMs =
+            ts != null && state.lastTriggerMs != null && ts > state.lastTriggerMs && ts - state.lastTriggerMs <= 600_000
+              ? ts - state.lastTriggerMs
+              : null;
+
+          state.tokenCountFallbackGens.push({
+            id: `tc-${state.tokenCountFallbackGens.length}`,
+            timestampMs: ts,
+            requestedModel: state.currentModel || fallbackModel || "Unknown",
+            responseModel: state.currentModel || fallbackModel || "Unknown",
+            effort: state.currentEffort,
+            inputTokens: Math.max(0, rawIn - cacheRead) + cacheWrite,
+            cacheReadTokens: cacheRead,
+            outputTokens: output,
+            thinkingTokens: reasoning,
+            durationMs,
+            contextUsedTokens: rawIn + cacheWrite,
+            contextMaxTokens: state.modelContextWindow,
+          });
+        }
+        return;
       }
-      if (pType === "user_message") {
-        userMsgTurnCount += 1;
-        stepCount += 1;
-        if (ts != null) lastTriggerMs = ts;
-        continue;
-      }
-      if (pType === "token_count") {
-        const info =
-          payload.info && typeof payload.info === "object"
-            ? (payload.info as Record<string, unknown>)
-            : null;
-        if (!info) continue;
-        const win = toPositiveNumber(info.model_context_window);
-        if (win != null) modelContextWindow = win;
 
-        const totalUsage =
-          info.total_token_usage && typeof info.total_token_usage === "object"
-            ? (info.total_token_usage as Record<string, unknown>)
+      if (type === "token_usage_record" && payload) {
+        const usage =
+          payload.usage && typeof payload.usage === "object"
+            ? (payload.usage as Record<string, unknown>)
             : null;
-        const lastUsage =
-          info.last_token_usage && typeof info.last_token_usage === "object"
-            ? (info.last_token_usage as Record<string, unknown>)
-            : null;
-        const cumTotal = toFiniteNumber(totalUsage?.total_tokens);
-        if (cumTotal <= lastFallbackTotalTokens || !lastUsage) continue;
-        const lastTotal = toFiniteNumber(lastUsage.total_tokens);
-        if (lastTotal <= 0) continue;
-        lastFallbackTotalTokens = cumTotal;
+        if (!usage || toFiniteNumber(usage.total_tokens) <= 0) return;
 
-        const rawIn = toFiniteNumber(lastUsage.input_tokens);
-        const cacheRead = toFiniteNumber(lastUsage.cached_input_tokens);
-        const cacheWrite = toFiniteNumber(lastUsage.cache_write_input_tokens);
-        const output = toFiniteNumber(lastUsage.output_tokens);
-        const reasoning = toFiniteNumber(lastUsage.reasoning_output_tokens);
+        const respId = typeof payload.response_id === "string" ? payload.response_id.trim() : "";
+        if (respId) {
+          if (state.seenResponseIds.has(respId)) return;
+          state.seenResponseIds.add(respId);
+        }
+
+        const recModel = String(payload.model || "").trim() || state.currentModel || fallbackModel || "Unknown";
+        if (payload.model && typeof payload.model === "string") {
+          state.currentModel = payload.model.trim();
+        }
+
+        // OpenAI/Codex input_tokens ALREADY includes cached_input_tokens
+        const rawIn = toFiniteNumber(usage.input_tokens);
+        const cacheRead = toFiniteNumber(usage.cached_input_tokens);
+        const cacheWrite = toFiniteNumber(usage.cache_write_input_tokens);
+        const output = toFiniteNumber(usage.output_tokens);
+        const reasoning = toFiniteNumber(usage.reasoning_output_tokens);
         const durationMs =
-          ts != null && lastTriggerMs != null && ts > lastTriggerMs && ts - lastTriggerMs <= 600_000
-            ? ts - lastTriggerMs
+          ts != null && state.lastTriggerMs != null && ts > state.lastTriggerMs && ts - state.lastTriggerMs <= 600_000
+            ? ts - state.lastTriggerMs
             : null;
+        if (ts != null) state.lastTriggerMs = ts;
 
-        tokenCountFallbackGens.push({
-          id: `tc-${tokenCountFallbackGens.length}`,
+        state.usageRecordGens.push({
+          id: respId || `tur-${state.usageRecordGens.length}`,
           timestampMs: ts,
-          requestedModel: currentModel || fallbackModel || "Unknown",
-          responseModel: currentModel || fallbackModel || "Unknown",
-          effort: currentEffort,
+          requestedModel: recModel,
+          responseModel: recModel,
+          effort: state.currentEffort,
           inputTokens: Math.max(0, rawIn - cacheRead) + cacheWrite,
           cacheReadTokens: cacheRead,
           outputTokens: output,
           thinkingTokens: reasoning,
           durationMs,
           contextUsedTokens: rawIn + cacheWrite,
-          contextMaxTokens: modelContextWindow,
+          contextMaxTokens: state.modelContextWindow,
         });
       }
-      continue;
-    }
-
-    if (type === "token_usage_record" && payload) {
-      const usage =
-        payload.usage && typeof payload.usage === "object"
-          ? (payload.usage as Record<string, unknown>)
-          : null;
-      if (!usage || toFiniteNumber(usage.total_tokens) <= 0) continue;
-
-      const respId = typeof payload.response_id === "string" ? payload.response_id.trim() : "";
-      if (respId) {
-        if (seenResponseIds.has(respId)) continue;
-        seenResponseIds.add(respId);
-      }
-
-      const recModel = String(payload.model || "").trim() || currentModel || fallbackModel || "Unknown";
-      if (payload.model && typeof payload.model === "string") {
-        currentModel = payload.model.trim();
-      }
-
-      // OpenAI/Codex input_tokens ALREADY includes cached_input_tokens
-      const rawIn = toFiniteNumber(usage.input_tokens);
-      const cacheRead = toFiniteNumber(usage.cached_input_tokens);
-      const cacheWrite = toFiniteNumber(usage.cache_write_input_tokens);
-      const output = toFiniteNumber(usage.output_tokens);
-      const reasoning = toFiniteNumber(usage.reasoning_output_tokens);
-      const durationMs =
-        ts != null && lastTriggerMs != null && ts > lastTriggerMs && ts - lastTriggerMs <= 600_000
-          ? ts - lastTriggerMs
-          : null;
-      if (ts != null) lastTriggerMs = ts;
-
-      usageRecordGens.push({
-        id: respId || `tur-${usageRecordGens.length}`,
-        timestampMs: ts,
-        requestedModel: recModel,
-        responseModel: recModel,
-        effort: currentEffort,
-        inputTokens: Math.max(0, rawIn - cacheRead) + cacheWrite,
-        cacheReadTokens: cacheRead,
-        outputTokens: output,
-        thinkingTokens: reasoning,
-        durationMs,
-        contextUsedTokens: rawIn + cacheWrite,
-        contextMaxTokens: modelContextWindow,
-      });
-    }
-  }
-
-  const generations = usageRecordGens.length > 0 ? usageRecordGens : tokenCountFallbackGens;
-  const parsed: CodexParsedSession = {
-    turnCount: taskTurnCount > 0 ? taskTurnCount : userMsgTurnCount,
-    stepCount,
-    toolCount,
-    compactionCount,
-    model: currentModel || fallbackModel,
-    modelContextWindow,
-    toolTimeMs: mergeIntervalsDuration(toolIntervals),
-    generations,
-  };
-  sessionCache.set(cacheKey, parsed);
-  return parsed;
+    },
+  );
+  if (!next) return null;
+  sessionCache.set(filePath, next);
+  return next.state;
 }
 
 export function readCodexSessionTelemetry(input: {
@@ -307,7 +298,12 @@ export function readCodexSessionTelemetry(input: {
 
   const fallbackModel = String(input.model || "").trim() || "Unknown";
   const parsed = parseCodexSessionFile(filePath, fallbackModel);
-  if (!parsed || (parsed.generations.length === 0 && parsed.turnCount === 0)) return null;
+  if (!parsed) return null;
+
+  const generations =
+    parsed.usageRecordGens.length > 0 ? parsed.usageRecordGens : parsed.tokenCountFallbackGens;
+  const turnCount = parsed.taskTurnCount > 0 ? parsed.taskTurnCount : parsed.userMsgTurnCount;
+  if (generations.length === 0 && turnCount === 0) return null;
 
   return buildProviderTelemetrySnapshot({
     agentId: input.agentId,
@@ -316,15 +312,15 @@ export function readCodexSessionTelemetry(input: {
     source: "codex",
     telemetryTier: "standard",
     supportsDashboard: false,
-    requestedModel: parsed.model || fallbackModel,
+    requestedModel: parsed.currentModel || fallbackModel,
     fallbackEffort: input.effort,
-    turnCount: Math.max(parsed.turnCount, parsed.generations.length > 0 ? 1 : 0),
+    turnCount: Math.max(turnCount, generations.length > 0 ? 1 : 0),
     stepCount: parsed.stepCount,
     toolCount: parsed.toolCount,
-    toolTimeMs: parsed.toolTimeMs,
+    toolTimeMs: mergeIntervalsDuration(parsed.toolIntervals),
     compactionCount: parsed.compactionCount,
     contextMaxTokens: parsed.modelContextWindow,
-    generations: parsed.generations,
+    generations,
     pricingMode: input.pricingMode,
   });
 }
