@@ -8,14 +8,11 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
-  ACCOUNT_METADATA_KEY,
   AGENT_ID_METADATA_KEY,
-  AUTO_ACCOUNT_ID,
   SYSTEM_ACCOUNT_ID,
   accountIdFromMetadata,
   isAntigravityProvider,
   pendingAccountIdFromMetadata,
-  runtimeAccountFromMetadata,
   type AccountSummary,
 } from "../../../shared/console/contracts";
 import { useResolvedComposerAgentId } from "../../session-popover";
@@ -48,7 +45,6 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
   const agentSnap = useAgent(agentId ?? "", (agent) => ({
     status: agent.status,
     model: agent.model,
-    workspaceId: agent.workspaceId,
   }));
   const scheduledLocal = useSyncExternalStore(
     observation ? observation.subscribe : noopSubscribe,
@@ -69,8 +65,7 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
   const list = data.accounts;
   const currentAccountId = accountIdFromMetadata(composer.agent.metadata);
   const scheduledTarget = pendingAccountIdFromMetadata(composer.agent.metadata) ?? scheduledLocal;
-  const usableAccounts = list.filter((account) => account.usable && account.status !== "signed-out");
-  if (!liveIsAntigravity && usableAccounts.length < 2 && !scheduledTarget) {
+  if (!liveIsAntigravity && !scheduledTarget) {
     return null;
   }
   const model = liveIsAntigravity ? (composer.agent.model ?? agentSnap?.model ?? null) : null;
@@ -96,18 +91,7 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
   const scheduledHealthy = !scheduledAccount || (scheduledAccount.usable && scheduledAccount.status !== "signed-out");
   const scheduledQuota = scheduledAccount && scheduledHealthy ? tightestQuotaPercent(scheduledAccount, null, locale) : null;
   const scheduledFullQuota = scheduledAccount && scheduledHealthy ? compactQuotaSummary(scheduledAccount, null, locale) : null;
-  const hasPriorAgyBinding =
-    (typeof composer.agent.metadata[ACCOUNT_METADATA_KEY] === "string" &&
-      (composer.agent.metadata[ACCOUNT_METADATA_KEY] as string).length > 0) ||
-    Boolean(runtimeAccountFromMetadata(composer.agent.metadata));
-  const wsDefaultId = agentSnap?.workspaceId ? data.workspaceDefaults?.[agentSnap.workspaceId] : undefined;
-  const defaultTargetId = wsDefaultId ?? data.defaultAccountId;
-  const defaultTargetName = defaultTargetId === AUTO_ACCOUNT_ID ? t("auto.label") : accountNameOf(defaultTargetId);
-  const switchHint = scheduledTarget
-    ? t("switchAccountQueuedHint", { label: accountNameOf(scheduledTarget) })
-    : hasPriorAgyBinding
-      ? t("switchAccountPriorHint", { label: accountNameOf(currentAccountId) })
-      : t("switchAccountDefaultHint", { label: defaultTargetName });
+  const switchHint = scheduledTarget ? t("switchAccountQueuedHint", { label: accountNameOf(scheduledTarget) }) : "";
   const triggerQuota = liveIsAntigravity ? buttonQuota : scheduledTarget ? scheduledQuota : null;
   const triggerHealthy = liveIsAntigravity ? healthy : scheduledHealthy;
   const triggerAccessibilityLabel = liveIsAntigravity
@@ -186,9 +170,7 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
                   ? tint(colors.foreground, 0.06)
                   : tint(colors.foreground, 0.03),
             })
-          : !liveIsAntigravity && !scheduledTarget
-            ? () => ({ gap: 2, paddingHorizontal: 6 })
-            : undefined
+          : undefined
       }
       trigger={() =>
         compactSheet ? (
@@ -303,7 +285,7 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
             ) : null}
             <Icon name="ChevronDown" size={12} color={colors.foregroundMuted} />
           </>
-        ) : scheduledTarget ? (
+        ) : (
           <>
             <Icon icon={ANTIGRAVITY_MARK} size={13} color={colors.accent} />
             <Text
@@ -314,7 +296,7 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
                 flexShrink: 1,
               }}
             >
-              {`→ ${accountNameOf(scheduledTarget)}`}
+              {`→ ${accountNameOf(scheduledTarget ?? "")}`}
             </Text>
             {scheduledQuota ? (
               <Text numberOfLines={1} style={{ ...font.small, ...tabular, color: colors.foregroundMuted }}>
@@ -322,11 +304,6 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
               </Text>
             ) : null}
             <Icon name="ChevronDown" size={12} color={colors.foregroundMuted} />
-          </>
-        ) : (
-          <>
-            <Icon icon={ANTIGRAVITY_MARK} size={13} color={colors.foregroundMuted} />
-            <Icon name="ChevronDown" size={11} color={colors.foregroundMuted} />
           </>
         )
       }
