@@ -11,7 +11,9 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import {
   THRESHOLD_PRESETS,
+  canonicalModelRuleKey,
   formatTokensCompact,
+  resolveThresholdForModel,
 } from "../../../shared/auto-compact";
 import {
   AGENT_ID_METADATA_KEY,
@@ -182,10 +184,22 @@ export function AgentContextItem({
 
   const acConfig = acState?.config ?? null;
   const acStatus = acState?.status ?? null;
-  const thresholdLabel = acConfig ? formatTokensCompact(acConfig.thresholdTokens) : null;
+  const liveModelId = composer.agent.model ?? agentModel ?? null;
+  const modelRuleKey = canonicalModelRuleKey(liveModelId);
+  const resolvedCompact = acConfig ? resolveThresholdForModel(acConfig, liveModelId) : null;
+  const activeThreshold = resolvedCompact?.tokens ?? acConfig?.thresholdTokens ?? null;
+  const matchedModelRuleKey = resolvedCompact?.matchedModelKey ?? null;
+  const thresholdLabel = activeThreshold != null ? formatTokensCompact(activeThreshold) : null;
   const isCustomThreshold =
-    acConfig != null &&
-    !THRESHOLD_PRESETS.some((preset) => preset.tokens === acConfig.thresholdTokens);
+    activeThreshold != null &&
+    !THRESHOLD_PRESETS.some((preset) => preset.tokens === activeThreshold);
+  const [compactScope, setCompactScope] = useState<"global" | "model">(
+    matchedModelRuleKey ? "model" : "global",
+  );
+
+  useEffect(() => {
+    setCompactScope(matchedModelRuleKey ? "model" : "global");
+  }, [matchedModelRuleKey, modelRuleKey]);
 
   const handleSelectThreshold = async (nextTokens: number | null) => {
     if (savingCompact) return;
@@ -194,10 +208,34 @@ export function AgentContextItem({
       if (nextTokens === null) {
         await autoCompact.save({ enabled: false });
         toast.show("自动压缩已暂停", { variant: "info" });
+      } else if (compactScope === "model" && modelRuleKey) {
+        await autoCompact.save({
+          enabled: true,
+          modelThresholds: {
+            ...(acConfig?.modelThresholds ?? {}),
+            [modelRuleKey]: nextTokens,
+          },
+        });
+        toast.show(`已为 ${modelRuleKey} 设为 ${formatTokensCompact(nextTokens)}`, { variant: "success" });
       } else {
         await autoCompact.save({ enabled: true, thresholdTokens: nextTokens });
         toast.show(`自动压缩阈值已设为 ${formatTokensCompact(nextTokens)}`, { variant: "success" });
       }
+    } catch (reason) {
+      toast.error(errorMessage(reason));
+    } finally {
+      setSavingCompact(false);
+    }
+  };
+
+  const handleResetModelRule = async () => {
+    if (savingCompact || !matchedModelRuleKey) return;
+    setSavingCompact(true);
+    try {
+      const nextRules = { ...(acConfig?.modelThresholds ?? {}) };
+      delete nextRules[matchedModelRuleKey];
+      await autoCompact.save({ modelThresholds: nextRules });
+      toast.show(`已移除 ${matchedModelRuleKey} 专属上限，恢复全局默认`, { variant: "info" });
     } catch (reason) {
       toast.error(errorMessage(reason));
     } finally {
@@ -842,7 +880,13 @@ export function AgentContextItem({
               <Badge
                 colors={colors}
                 tone={acConfig.enabled ? "accent" : "neutral"}
-                label={acConfig.enabled && thresholdLabel ? thresholdLabel : "已暂停"}
+                label={
+                  acConfig.enabled && thresholdLabel
+                    ? matchedModelRuleKey
+                      ? `${thresholdLabel} · 模型专属`
+                      : thresholdLabel
+                    : "已暂停"
+                }
               />
             </View>
             {!acStatus.ownership.isOwner ? (
@@ -852,9 +896,78 @@ export function AgentContextItem({
             ) : null}
           </View>
 
+          {modelRuleKey ? (
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={savingCompact}
+                  onPress={() => setCompactScope("global")}
+                  style={{
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: radius.sm,
+                    borderWidth: 1,
+                    borderColor: compactScope === "global" ? colors.accent : colors.border,
+                    backgroundColor: compactScope === "global" ? tint(colors.accent, 0.14) : "transparent",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: compactScope === "global" ? "600" : "500",
+                      color: compactScope === "global" ? colors.accent : colors.foregroundMuted,
+                    }}
+                  >
+                    全局默认
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={savingCompact}
+                  onPress={() => setCompactScope("model")}
+                  style={{
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: radius.sm,
+                    borderWidth: 1,
+                    borderColor: compactScope === "model" ? colors.accent : colors.border,
+                    backgroundColor: compactScope === "model" ? tint(colors.accent, 0.14) : "transparent",
+                    flexShrink: 1,
+                  }}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 11,
+                      fontWeight: compactScope === "model" ? "600" : "500",
+                      color: compactScope === "model" ? colors.accent : colors.foregroundMuted,
+                    }}
+                  >
+                    {`仅 ${modelRuleKey}`}
+                  </Text>
+                </Pressable>
+              </View>
+              {matchedModelRuleKey ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={savingCompact}
+                  onPress={() => void handleResetModelRule()}
+                  style={{ paddingHorizontal: 6, paddingVertical: 2 }}
+                >
+                  <Text style={{ fontSize: 10, color: colors.foregroundMuted }}>恢复全局</Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
+
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
             {THRESHOLD_PRESETS.map((preset) => {
-              const selected = acConfig.enabled && acConfig.thresholdTokens === preset.tokens;
+              const selected =
+                acConfig.enabled &&
+                (compactScope === "model" && modelRuleKey
+                  ? activeThreshold === preset.tokens && Boolean(matchedModelRuleKey)
+                  : acConfig.thresholdTokens === preset.tokens);
               return (
                 <Pressable
                   key={preset.id}

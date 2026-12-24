@@ -1,6 +1,11 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { autoCompactSettings, getStatusRpc, installHookRpc } from "./shared/settings";
-import { handleAgentOpenBefore, handleTurnAfter, handleTurnBefore } from "./server/auto-compact";
+import {
+  handleAgentCreateBefore,
+  handleAgentOpenBefore,
+  handleTurnAfter,
+  handleTurnBefore,
+} from "./server/auto-compact";
 import {
   ensureDataDirs,
   getConfigPath,
@@ -65,9 +70,13 @@ export default function contribute(server: PluginServerContext) {
     `[agy-auto-compact] Loaded (owner=${initialLease.isOwner}, ownerPlugin=${initialLease.ownerPluginId ?? "none"}, enabled=${cfg.enabled}, thresholdTokens=${cfg.thresholdTokens}, config=${getConfigPath()})`,
   );
 
-  const removeOpenBefore = server.addHook("agent.open.before", async (payload) => {
+  const removeCreateBefore = server.addHook("agent.create.before", async (payload) => {
     if (!lease.isOwner()) return;
-    return handleAgentOpenBefore(payload);
+    return handleAgentCreateBefore(payload);
+  });
+  const removeOpenBefore = server.addHook("agent.open.before", async (payload, context) => {
+    if (!lease.isOwner()) return;
+    return handleAgentOpenBefore(payload, context);
   });
   const removeTurnBefore = server.addHook("agent.turn.before", async (event, context) => {
     if (!lease.isOwner()) return;
@@ -85,6 +94,7 @@ export default function contribute(server: PluginServerContext) {
       setBrakeHookActive(false);
     }
     removeSettingsSub();
+    removeCreateBefore();
     removeOpenBefore();
     removeTurnBefore();
     removeTurnAfter();

@@ -151,17 +151,38 @@ function quoteCommandArg(arg: string): string {
   return /\s/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg;
 }
 
-function readHooksFile(filePath: string): AgyHooksFile {
+type HooksFileReadResult =
+  | { ok: true; exists: false; hooks: AgyHooksFile; rawText: "" }
+  | { ok: true; exists: true; hooks: AgyHooksFile; rawText: string }
+  | { ok: false; error: string };
+
+function readHooksFileSafe(filePath: string): HooksFileReadResult {
+  let rawText: string;
   try {
-    const raw = fs.readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as AgyHooksFile;
+    rawText = fs.readFileSync(filePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { ok: true, exists: false, hooks: {}, rawText: "" };
     }
-    return {};
-  } catch {
-    return {};
+    return { ok: false, error: `Failed to read ${toDisplayPath(filePath)}: ${String(err)}` };
   }
+  try {
+    const parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, error: `${toDisplayPath(filePath)} must contain a JSON object.` };
+    }
+    return { ok: true, exists: true, hooks: parsed as AgyHooksFile, rawText };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `${toDisplayPath(filePath)} contains invalid JSON (${err instanceof Error ? err.message : String(err)}).`,
+    };
+  }
+}
+
+function readHooksFile(filePath: string): AgyHooksFile {
+  const res = readHooksFileSafe(filePath);
+  return res.ok ? res.hooks : {};
 }
 
 function listActionsContainBrakeHook(actions: unknown): boolean {
@@ -258,7 +279,16 @@ export async function installAutoCompactHook() {
   const hooksFilePath = getHooksFilePath();
   const bundledScriptPath = resolveBundledHookScriptPath();
 
-  const hooks = readHooksFile(hooksFilePath);
+  const hooksRead = readHooksFileSafe(hooksFilePath);
+  if (!hooksRead.ok) {
+    return {
+      hookInstalled: false,
+      code: "hooks_file_invalid" as const,
+      hookScriptPath: toDisplayPath(bundledScriptPath ?? getInstalledHookScriptPath()),
+      message: `${hooksRead.error} Refusing to overwrite ${toDisplayPath(hooksFilePath)}.`,
+    };
+  }
+  const hooks = hooksRead.hooks;
   if (hasAutoCompactHook(hooks)) {
     const stablePath = materializeHookScriptToDataDir(bundledScriptPath);
     return {
@@ -308,6 +338,22 @@ export async function installAutoCompactHook() {
   }
 
   fs.mkdirSync(path.dirname(resolvedHooksPath), { recursive: true });
+  if (hooksRead.exists) {
+    try {
+      const currentRaw = fs.readFileSync(resolvedHooksPath, "utf8");
+      if (currentRaw !== hooksRead.rawText) {
+        return {
+          hookInstalled: false,
+          code: "hooks_file_invalid" as const,
+          hookScriptPath: toDisplayPath(stableScriptPath),
+          message: `${toDisplayPath(hooksFilePath)} changed concurrently; please retry install.`,
+        };
+      }
+      fs.writeFileSync(`${resolvedHooksPath}.bak`, hooksRead.rawText, "utf8");
+    } catch {
+      // Ignore backup failure; atomic rename still protects the target file
+    }
+  }
   const tmpPath = `${resolvedHooksPath}.${process.pid}.tmp`;
   fs.writeFileSync(tmpPath, `${JSON.stringify(nextHooks, null, 2)}\n`, "utf8");
   if (existingMode !== null) {

@@ -19,10 +19,15 @@ import contributeAutoCompactServer from "../plugins/agy-auto-compact/index.serve
 import contributeSessionStatsServer from "../plugins/session-stats/index.server";
 import { buildSparklines } from "../shared/analytics-math";
 import {
+  DEFAULT_THRESHOLD_TOKENS,
   buildCompactCommand,
+  canonicalModelRuleKey,
   formatTokensCompact,
   parseThresholdInput,
+  resolveThresholdForModel,
 } from "../shared/auto-compact";
+import { inferContextWindowTokens } from "../server/adapters/builder";
+import { windowForModel } from "../server/console/agyRecords";
 import { resolveActiveRate } from "../shared/pricing";
 import {
   AGENT_ID_METADATA_KEY,
@@ -1242,6 +1247,89 @@ describe("antigravity-console integration", () => {
     } finally {
       if (prevPaseo === undefined) delete process.env.PASEO_HOME;
       else process.env.PASEO_HOME = prevPaseo;
+    }
+  });
+
+  it("supports per-model thresholds, 384K default, Claude 1M windows, and safe hooks.json installation", async () => {
+    assert.equal(DEFAULT_THRESHOLD_TOKENS, 384_000);
+
+    // canonicalModelRuleKey strips antigravity/ prefix and effort suffixes
+    assert.equal(canonicalModelRuleKey("antigravity/claude-opus-5-5-high"), "claude-opus-5-5");
+    assert.equal(canonicalModelRuleKey("gemini-4-neon-xhigh"), "gemini-4-neon");
+    assert.equal(canonicalModelRuleKey("gemini-4-carbon-max"), "gemini-4-carbon");
+    assert.equal(canonicalModelRuleKey("gemini-helium-medium"), "gemini-helium");
+    assert.equal(canonicalModelRuleKey("gemini-4-hydrogen-low"), "gemini-4-hydrogen");
+    assert.equal(canonicalModelRuleKey("gemini-4-neon-minimal"), "gemini-4-neon");
+    assert.equal(canonicalModelRuleKey("gemini-4-neon-auto"), "gemini-4-neon");
+
+    // resolveThresholdForModel: exact beats substring, longest substring wins, antigravity/ ignored, fallback to global
+    const cfg = {
+      thresholdTokens: DEFAULT_THRESHOLD_TOKENS,
+      modelThresholds: {
+        claude: 300_000,
+        "claude-opus-5-5": 256_000,
+        "claude-opus-5-5-high": 220_000,
+        "gemini-4-neon": 512_000,
+      },
+    };
+    assert.deepEqual(resolveThresholdForModel(cfg, "antigravity/claude-opus-5-5-high"), {
+      tokens: 220_000,
+      matchedModelKey: "claude-opus-5-5-high",
+    });
+    assert.deepEqual(resolveThresholdForModel(cfg, "claude-opus-5-5-xhigh"), {
+      tokens: 256_000,
+      matchedModelKey: "claude-opus-5-5",
+    });
+    assert.deepEqual(resolveThresholdForModel(cfg, "antigravity/claude-sonnet-5-5"), {
+      tokens: 300_000,
+      matchedModelKey: "claude",
+    });
+    assert.deepEqual(resolveThresholdForModel(cfg, "antigravity/gemini-4-neon-medium"), {
+      tokens: 512_000,
+      matchedModelKey: "gemini-4-neon",
+    });
+    assert.deepEqual(resolveThresholdForModel(cfg, "gemini-helium"), {
+      tokens: 384_000,
+      matchedModelKey: null,
+    });
+
+    // Claude context windows are 1M, not 200K
+    assert.equal(windowForModel("claude-opus-5-5-high"), 1_000_000);
+    assert.equal(windowForModel("claude-sonnet-5-5"), 1_000_000);
+    assert.equal(inferContextWindowTokens("claude-opus-5-5"), 1_000_000);
+
+    // installAutoCompactHook refuses invalid JSON and backs up valid hooks.json
+    const prevPaseo = process.env.PASEO_HOME;
+    const prevGemini = process.env.ANTIGRAVITY_GEMINI_DIR;
+    const fakePaseo = makeTempDir("paseo-hook-safe-");
+    const fakeGemini = makeTempDir("gemini-hook-safe-");
+    const configDir = join(fakeGemini, "config");
+    mkdirSync(configDir, { recursive: true });
+    const hooksPath = join(configDir, "hooks.json");
+    process.env.PASEO_HOME = fakePaseo;
+    process.env.ANTIGRAVITY_GEMINI_DIR = fakeGemini;
+    try {
+      const broken = "{broken";
+      writeFileSync(hooksPath, broken, "utf8");
+      const invalidRes = await installAutoCompactHook();
+      assert.equal(invalidRes.hookInstalled, false);
+      assert.equal(invalidRes.code, "hooks_file_invalid");
+      assert.equal(readFileSync(hooksPath, "utf8"), broken);
+
+      const original = JSON.stringify({ other: { PreInvocation: [] } }, null, 2);
+      writeFileSync(hooksPath, original, "utf8");
+      const installedRes = await installAutoCompactHook();
+      assert.equal(installedRes.hookInstalled, true);
+      assert.equal(installedRes.code, "installed");
+      assert.equal(readFileSync(`${hooksPath}.bak`, "utf8"), original);
+      const updated = JSON.parse(readFileSync(hooksPath, "utf8")) as Record<string, unknown>;
+      assert.ok("other" in updated);
+      assert.ok("paseo-agy-auto-compact" in updated);
+    } finally {
+      if (prevPaseo === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevPaseo;
+      if (prevGemini === undefined) delete process.env.ANTIGRAVITY_GEMINI_DIR;
+      else process.env.ANTIGRAVITY_GEMINI_DIR = prevGemini;
     }
   });
 });

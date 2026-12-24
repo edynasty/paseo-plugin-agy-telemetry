@@ -58,9 +58,9 @@ export function registerAutoCompactServer(
   });
   server.handle(autoCompactInstallHookRpc, () => installAutoCompactHook());
 
-  const removeOpenBefore = server.addHook("agent.open.before", async (payload) => {
+  const removeOpenBefore = server.addHook("agent.open.before", async (payload, context) => {
     if (!lease.isOwner()) return;
-    return handleAgentOpenBefore(payload);
+    return handleAgentOpenBefore(payload, context);
   });
   const removeTurnBefore = server.addHook("agent.turn.before", async (event, context) => {
     if (!lease.isOwner()) return;

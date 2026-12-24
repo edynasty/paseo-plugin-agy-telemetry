@@ -4,6 +4,8 @@ import path from "node:path";
 import {
   DEFAULT_RESUME_PROMPT,
   DEFAULT_THRESHOLD_TOKENS,
+  MAX_THRESHOLD_TOKENS,
+  MIN_THRESHOLD_TOKENS,
   type AutoCompactConfigValues,
 } from "../../shared/auto-compact";
 
@@ -38,6 +40,7 @@ export interface CooldownState {
 export const DEFAULT_CONFIG: AutoCompactConfig = {
   enabled: true,
   thresholdTokens: DEFAULT_THRESHOLD_TOKENS,
+  modelThresholds: {},
   nativeAutoCompact: true,
   midTurnBrake: true,
   endOfTurnCompact: true,
@@ -51,8 +54,24 @@ export const DEFAULT_CONFIG: AutoCompactConfig = {
 export interface AgentState {
   background: boolean;
   sessionId?: string | null;
+  model?: string | null;
   nativeThresholdTokens?: number | null;
   updatedAt: number;
+}
+
+function sanitizeModelThresholds(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: Record<string, number> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    const trimmed = key.trim();
+    if (!trimmed || trimmed.length > 120) continue;
+    const num = Number(val);
+    if (!Number.isFinite(num)) continue;
+    const rounded = Math.round(num);
+    if (rounded < MIN_THRESHOLD_TOKENS || rounded > MAX_THRESHOLD_TOKENS) continue;
+    result[trimmed] = rounded;
+  }
+  return result;
 }
 
 export function getDataDir(): string {
@@ -103,9 +122,10 @@ export function readConfig(): AutoCompactConfig {
     return {
       ...DEFAULT_CONFIG,
       ...parsed,
+      modelThresholds: sanitizeModelThresholds(parsed.modelThresholds),
     };
   } catch {
-    return { ...DEFAULT_CONFIG };
+    return { ...DEFAULT_CONFIG, modelThresholds: {} };
   }
 }
 
@@ -113,6 +133,7 @@ export function toPublicConfig(cfg: AutoCompactConfig): AutoCompactConfigValues 
   return {
     enabled: cfg.enabled,
     thresholdTokens: cfg.thresholdTokens,
+    modelThresholds: sanitizeModelThresholds(cfg.modelThresholds),
     nativeAutoCompact: cfg.nativeAutoCompact,
     midTurnBrake: cfg.midTurnBrake,
     endOfTurnCompact: cfg.endOfTurnCompact,
@@ -208,6 +229,7 @@ export function mergeAgentState(agentId: string, patch: Partial<AgentState>): Ag
   const next: AgentState = {
     background: patch.background ?? prev?.background ?? false,
     sessionId: patch.sessionId !== undefined ? patch.sessionId : (prev?.sessionId ?? null),
+    model: patch.model !== undefined ? patch.model : (prev?.model ?? null),
     nativeThresholdTokens:
       patch.nativeThresholdTokens !== undefined
         ? patch.nativeThresholdTokens
@@ -261,6 +283,9 @@ export function patchConfig(patch: Partial<AutoCompactConfigValues>): AutoCompac
   const next: AutoCompactConfig = {
     ...existing,
     ...patch,
+    modelThresholds: sanitizeModelThresholds(
+      patch.modelThresholds !== undefined ? patch.modelThresholds : existing.modelThresholds,
+    ),
     debug: existing.debug ?? false,
     testOverride: existing.testOverride ?? null,
   };

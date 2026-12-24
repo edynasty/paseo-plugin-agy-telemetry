@@ -166,7 +166,7 @@ export function inferContextWindowTokens(
   else if (/gpt[-\s]*4[.-]?1/.test(m)) base = 1_000_000;
   else if (/gpt[-\s]*(?:5|6)/.test(m)) base = 400_000;
   else if (/gpt[-\s]*4o|\bo3\b|\bo4[-\s]*mini\b/.test(m)) base = 200_000;
-  else if (/claude/.test(m)) base = used > 200_000 ? 1_000_000 : 200_000;
+  else if (/claude/.test(m)) base = 1_000_000;
   else if (/deepseek/.test(m)) base = 128_000;
 
   if (base != null && used > base) {

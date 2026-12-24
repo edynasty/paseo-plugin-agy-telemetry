@@ -493,7 +493,7 @@ export function resolveConversationCalls(
 export function windowForModel(model: string | null): number | null {
   const name = (model ?? "").toLowerCase().replace(/^antigravity\//, "");
   if (name.startsWith("gemini") || name.includes("orchestrator")) return 1_048_576;
-  if (name.startsWith("claude")) return 200_000;
+  if (name.startsWith("claude")) return 1_000_000;
   if (name.startsWith("gpt-oss")) return 131_072;
   return null;
 }

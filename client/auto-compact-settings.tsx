@@ -6,11 +6,14 @@ import {
   COOLDOWN_OPTIONS,
   DEFAULT_RESUME_PROMPT,
   DEFAULT_THRESHOLD_TOKENS,
+  KNOWN_AGY_MODEL_PRESETS,
   MAX_THRESHOLD_TOKENS,
   MINIMAL_RESUME_PROMPT,
   MIN_THRESHOLD_TOKENS,
   THRESHOLD_PRESETS,
+  canonicalModelRuleKey,
   formatTokensCompact,
+  normalizeModelKey,
   parseThresholdInput,
   type AutoCompactConfigValues,
   type ThresholdParseErrorCode,
@@ -97,6 +100,9 @@ export function AutoCompactSettingsSection({
   const [thresholdErrorCode, setThresholdErrorCode] = useState<ThresholdParseErrorCode | null>(null);
   const [resumeDraft, setResumeDraft] = useState<string | null>(null);
   const [endDraft, setEndDraft] = useState<string | null>(null);
+  const [modelKeyDraft, setModelKeyDraft] = useState("");
+  const [modelThresholdDraft, setModelThresholdDraft] = useState("384k");
+  const [modelRuleError, setModelRuleError] = useState<string | null>(null);
 
   const acConfig = autoCompact.data?.config ?? null;
   const acStatus = autoCompact.data?.status ?? null;
@@ -141,6 +147,46 @@ export function AutoCompactSettingsSection({
     );
   }, [savePatch, thresholdDraft]);
 
+  const handleSaveModelRule = useCallback(async () => {
+    const key = normalizeModelKey(modelKeyDraft);
+    if (!key) {
+      setModelRuleError("请输入或点选模型 ID（例如 claude-opus-5-5、gemini-4-neon）");
+      return;
+    }
+    const parsed = parseThresholdInput(modelThresholdDraft);
+    if ("errorCode" in parsed) {
+      setModelRuleError(
+        parsed.errorCode === "empty"
+          ? "请输入该模型的上下文阈值，例如 256k 或 512k"
+          : parsed.errorCode === "invalid_format"
+            ? "格式无效，请输入数字或带 k/m 后缀"
+            : `阈值需在 ${formatTokensCompact(MIN_THRESHOLD_TOKENS)} – ${formatTokensCompact(MAX_THRESHOLD_TOKENS)} 之间`,
+      );
+      return;
+    }
+    setModelRuleError(null);
+    const nextRules = {
+      ...(acConfig?.modelThresholds ?? {}),
+      [key]: parsed.tokens,
+    };
+    const ok = await savePatch(
+      { modelThresholds: nextRules },
+      `已为 ${key} 设置专属阈值 ${formatTokensCompact(parsed.tokens)}`,
+    );
+    if (ok) {
+      setModelKeyDraft("");
+    }
+  }, [acConfig?.modelThresholds, modelKeyDraft, modelThresholdDraft, savePatch]);
+
+  const handleRemoveModelRule = useCallback(
+    async (key: string) => {
+      const nextRules = { ...(acConfig?.modelThresholds ?? {}) };
+      delete nextRules[key];
+      await savePatch({ modelThresholds: nextRules }, `已移除 ${key} 的专属阈值`);
+    },
+    [acConfig?.modelThresholds, savePatch],
+  );
+
   const handleInstallHook = useCallback(async () => {
     if (installingHook) return;
     setInstallingHook(true);
@@ -167,9 +213,9 @@ export function AutoCompactSettingsSection({
 
   const thresholdError =
     thresholdErrorCode === "empty"
-      ? "请输入上下文阈值，例如 250k 或 272000"
+      ? "请输入上下文阈值，例如 384k 或 384000"
       : thresholdErrorCode === "invalid_format"
-        ? "格式无效，请输入数字或带 k/m 后缀，例如 250k、272000"
+        ? "格式无效，请输入数字或带 k/m 后缀，例如 384k、384000"
         : thresholdErrorCode === "out_of_range"
           ? `阈值需在 ${formatTokensCompact(MIN_THRESHOLD_TOKENS)}（${MIN_THRESHOLD_TOKENS.toLocaleString("en-US")}）到 ${formatTokensCompact(MAX_THRESHOLD_TOKENS)}（${MAX_THRESHOLD_TOKENS.toLocaleString("en-US")}）之间`
           : null;
@@ -273,7 +319,7 @@ export function AutoCompactSettingsSection({
           </View>
           <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
             <Text style={{ fontSize: 11, color: canvas.foregroundMuted, ...tabular }}>50K</Text>
-            <Text style={{ fontSize: 11, color: canvas.foregroundMuted, ...tabular }}>272K 推荐阈值</Text>
+            <Text style={{ fontSize: 11, color: canvas.foregroundMuted, ...tabular }}>384K 推荐阈值</Text>
             <Text style={{ fontSize: 11, color: canvas.foregroundMuted, ...tabular }}>1M 窗口上限</Text>
           </View>
         </View>
@@ -352,7 +398,7 @@ export function AutoCompactSettingsSection({
         <StackedRow
           visual={visual}
           label="自定义阈值（tokens）"
-          hint="支持填精确数字或简写，如 240000、250k、272K（范围 50K – 1M）。"
+          hint="支持填精确数字或简写，如 272000、384k、512K（范围 50K – 1M）。"
           error={thresholdError}
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
@@ -366,7 +412,7 @@ export function AutoCompactSettingsSection({
                   if (thresholdErrorCode) setThresholdErrorCode(null);
                 }}
                 onSubmitEditing={() => void handleApplyCustomThreshold()}
-                placeholder="例如 272000 或 250k"
+                placeholder="例如 384000 或 384k"
                 placeholderTextColor={tint(canvas.foregroundMuted, 0.7)}
                 style={inputStyle}
               />
@@ -380,6 +426,178 @@ export function AutoCompactSettingsSection({
               onPress={() => void handleApplyCustomThreshold()}
             />
           </View>
+        </StackedRow>
+      </ConsoleSettingsCard>
+
+      {/* 2.5 Per-Model Context Thresholds (OMP-style) */}
+      <ConsoleSettingsCard visual={visual}>
+        <StackedRow
+          visual={visual}
+          first
+          label="按模型单独设置上下文上限"
+          hint="类似 OMP 的单模型上下文配置；支持完整模型 ID 或子串匹配（最长匹配优先，自动忽略 antigravity/ 前缀），未匹配的模型沿用上方全局默认阈值。"
+          error={modelRuleError}
+        >
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {KNOWN_AGY_MODEL_PRESETS.map((preset) => {
+              const ruleKey = canonicalModelRuleKey(preset.key);
+              const configured = acConfig.modelThresholds?.[ruleKey];
+              const active = normalizeModelKey(modelKeyDraft) === ruleKey;
+              return (
+                <Pressable
+                  key={preset.key}
+                  accessibilityRole="button"
+                  disabled={saving}
+                  onPress={() => {
+                    setModelKeyDraft(ruleKey);
+                    setModelThresholdDraft(
+                      configured ? formatTokensCompact(configured).toLowerCase() : String(acConfig.thresholdTokens),
+                    );
+                    if (modelRuleError) setModelRuleError(null);
+                  }}
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: radius.md,
+                    borderWidth: 1,
+                    borderColor: active || configured ? canvas.accent : canvas.border,
+                    backgroundColor: active
+                      ? tint(canvas.accent, 0.2)
+                      : configured
+                        ? tint(canvas.accent, 0.1)
+                        : canvas.surface2,
+                  }}
+                >
+                  <Text
+                    style={{
+                      ...font.caption,
+                      fontWeight: active || configured ? "600" : "500",
+                      color: active || configured ? canvas.accent : canvas.foreground,
+                      ...tabular,
+                    }}
+                  >
+                    {configured ? `${preset.label} · ${formatTokensCompact(configured)}` : preset.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm, paddingTop: 2 }}>
+            <View style={{ flex: 2, minWidth: 180 }}>
+              <TextInput
+                accessibilityLabel="模型 ID 或关键词"
+                value={modelKeyDraft}
+                editable={!saving}
+                onChangeText={(text) => {
+                  setModelKeyDraft(text);
+                  if (modelRuleError) setModelRuleError(null);
+                }}
+                placeholder="模型 ID，如 claude-opus-5-5、gemini-4-neon"
+                placeholderTextColor={tint(canvas.foregroundMuted, 0.7)}
+                style={inputStyle}
+              />
+            </View>
+            <View style={{ flex: 1, minWidth: 110 }}>
+              <TextInput
+                accessibilityLabel="该模型的上下文阈值"
+                value={modelThresholdDraft}
+                editable={!saving}
+                onChangeText={(text) => {
+                  setModelThresholdDraft(text);
+                  if (modelRuleError) setModelRuleError(null);
+                }}
+                onSubmitEditing={() => void handleSaveModelRule()}
+                placeholder="例如 256k / 512k"
+                placeholderTextColor={tint(canvas.foregroundMuted, 0.7)}
+                style={inputStyle}
+              />
+            </View>
+            <Button
+              colors={canvas}
+              size="md"
+              variant="primary"
+              label="保存模型规则"
+              disabled={saving}
+              onPress={() => void handleSaveModelRule()}
+            />
+          </View>
+
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {[200_000, 272_000, 384_000, 512_000, 640_000].map((tokens) => (
+              <Pressable
+                key={tokens}
+                accessibilityRole="button"
+                disabled={saving}
+                onPress={() => {
+                  setModelThresholdDraft(String(tokens));
+                  if (modelRuleError) setModelRuleError(null);
+                }}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                  borderRadius: radius.sm,
+                  borderWidth: 1,
+                  borderColor: canvas.border,
+                  backgroundColor: canvas.surface2,
+                }}
+              >
+                <Text style={{ fontSize: 11, color: canvas.foregroundMuted, ...tabular }}>
+                  {formatTokensCompact(tokens)}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+
+          {Object.keys(acConfig.modelThresholds ?? {}).length > 0 ? (
+            <View style={{ gap: 6, paddingTop: 4 }}>
+              {Object.entries(acConfig.modelThresholds ?? {}).map(([key, tokens]) => (
+                <View
+                  key={key}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: space.sm,
+                    paddingHorizontal: space.md,
+                    paddingVertical: 8,
+                    borderRadius: radius.md,
+                    borderWidth: 1,
+                    borderColor: canvas.border,
+                    backgroundColor: canvas.surface2,
+                  }}
+                >
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setModelKeyDraft(key);
+                      setModelThresholdDraft(String(tokens));
+                    }}
+                    style={{ flex: 1, minWidth: 0, gap: 2 }}
+                  >
+                    <Text numberOfLines={1} style={{ ...font.small, fontWeight: "600", color: canvas.foreground }}>
+                      {key}
+                    </Text>
+                    <Text style={{ ...font.caption, color: canvas.foregroundMuted, ...tabular }}>
+                      {`${formatTokensCompact(tokens)} · ${tokens.toLocaleString("en-US")} tokens`}
+                    </Text>
+                  </Pressable>
+                  <Button
+                    colors={canvas}
+                    size="sm"
+                    variant="secondary"
+                    label="移除"
+                    disabled={saving}
+                    onPress={() => void handleRemoveModelRule(key)}
+                  />
+                </View>
+              ))}
+            </View>
+          ) : (
+            <Text style={{ ...font.caption, color: canvas.foregroundMuted }}>
+              {`未配置模型专属上限，所有模型均使用全局默认 ${formatTokensCompact(acConfig.thresholdTokens)}。`}
+            </Text>
+          )}
         </StackedRow>
       </ConsoleSettingsCard>
 
@@ -560,7 +778,7 @@ export function AutoCompactSettingsSection({
         <ConsoleSettingsRow
           visual={visual}
           label="恢复全部默认设置"
-          hint="重置为 272K 阈值、默认压缩提示词与全部推荐策略。"
+          hint="重置为 384K 全局阈值、清空单模型规则并恢复默认提示词与推荐策略。"
         >
           <Button
             colors={canvas}
@@ -573,6 +791,7 @@ export function AutoCompactSettingsSection({
                 {
                   enabled: true,
                   thresholdTokens: DEFAULT_THRESHOLD_TOKENS,
+                  modelThresholds: {},
                   nativeAutoCompact: true,
                   midTurnBrake: true,
                   endOfTurnCompact: true,
@@ -580,11 +799,13 @@ export function AutoCompactSettingsSection({
                   resumePrompt: DEFAULT_RESUME_PROMPT,
                   endOfTurnPrompt: "",
                 },
-                "已恢复默认设置（272K）",
+                "已恢复默认设置（384K）",
               ).then((ok) => {
                 if (ok) {
                   setResumeDraft(null);
                   setEndDraft(null);
+                  setModelKeyDraft("");
+                  setModelRuleError(null);
                 }
               });
             }}
