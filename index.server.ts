@@ -51,23 +51,23 @@ export default function contribute(server: PluginServerContext) {
     return resolveSessionTelemetryBatch(input.agentIds, input.pricingMode ?? defaultPricingMode, context);
   });
 
-  server.handle(dashboardSummaryRpc, (input) => {
+  server.handle(dashboardSummaryRpc, async (input) => {
     return getDashboardSummary(
       { ...input, pricingMode: input.pricingMode ?? defaultPricingMode },
       includeDesktopApp,
     );
   });
 
-  server.handle(requestEventsRpc, (input) => {
+  server.handle(requestEventsRpc, async (input) => {
     return getRequestEvents(
       { ...input, pricingMode: input.pricingMode ?? defaultPricingMode },
       includeDesktopApp,
     );
   });
 
-  server.handle(exportDashboardMarkdownRpc, (input) => {
+  server.handle(exportDashboardMarkdownRpc, async (input) => {
     return {
-      markdown: exportDashboardMarkdown(input, includeDesktopApp),
+      markdown: await exportDashboardMarkdown(input, includeDesktopApp),
     };
   });
 

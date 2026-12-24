@@ -113,6 +113,11 @@ export function observeAgents(
   const subagentCounts = new Map<string, { total: number; running: number }>();
   const pendingQuestionsByAgent = new Map<string, PendingQuestionInfo>();
   const scheduledSwitches = new Map<string, string>();
+  const switchingTargets = new Map<string, { accountId: string; mode: "now" | "after-turn" }>();
+  const switchTokens = new Map<string, number>();
+  const optimisticAccounts = new Map<string, { accountId: string; expiresAt: number }>();
+  const optimisticTimers = new Map<string, Timer>();
+  let switchTokenSeq = 0;
   const lastPolledAt = new Map<string, number>();
   const sessionGen = new Map<string, number>();
   const seenRecoveries = new Set<string>();
@@ -202,14 +207,62 @@ export function observeAgents(
     if (shouldEmit) emit();
   }
 
+  function clearOptimisticAccount(agentId: string) {
+    const timer = optimisticTimers.get(agentId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      optimisticTimers.delete(agentId);
+    }
+    optimisticAccounts.delete(agentId);
+  }
+
+  function setOptimisticAccount(agentId: string, accountId: string) {
+    clearOptimisticAccount(agentId);
+    const expiresAt = Date.now() + 5_000;
+    optimisticAccounts.set(agentId, { accountId, expiresAt });
+    const timer = setTimeout(() => {
+      optimisticTimers.delete(agentId);
+      const entry = optimisticAccounts.get(agentId);
+      if (entry && Date.now() >= entry.expiresAt) {
+        optimisticAccounts.delete(agentId);
+        emit();
+      }
+    }, 5_050);
+    optimisticTimers.set(agentId, timer);
+  }
+
   async function switchTo(agentId: string, account: AccountSummary, when: "now" | "after-turn") {
+    const inFlight = switchingTargets.get(agentId);
+    if (inFlight && inFlight.accountId === account.id && inFlight.mode === when) {
+      return;
+    }
+    const token = ++switchTokenSeq;
+    switchTokens.set(agentId, token);
+    switchingTargets.set(agentId, { accountId: account.id, mode: when });
+    emit();
     try {
       const result = await client.rpc(switchAgentAccountRpc, { agentId, accountId: account.id, when });
-      if (result.result === "scheduled") scheduledSwitches.set(agentId, account.id);
-      else scheduledSwitches.delete(agentId);
+      if (switchTokens.get(agentId) === token) {
+        switchingTargets.delete(agentId);
+        switchTokens.delete(agentId);
+      }
+      if (result.result === "scheduled") {
+        scheduledSwitches.set(agentId, account.id);
+        clearOptimisticAccount(agentId);
+      } else if (result.result === "switched") {
+        scheduledSwitches.delete(agentId);
+        setOptimisticAccount(agentId, account.id);
+      } else {
+        scheduledSwitches.delete(agentId);
+      }
       emit();
       notify(client.i18n.t(messages, result.result, { label: nameOf(result.accountLabel, account.kind) }));
     } catch (reason) {
+      if (switchTokens.get(agentId) === token) {
+        switchingTargets.delete(agentId);
+        switchTokens.delete(agentId);
+        emit();
+      }
       notify(errorMessage(reason));
     }
   }
@@ -218,6 +271,7 @@ export function observeAgents(
     try {
       const result = await client.rpc(cancelPendingSwitchRpc, { agentId });
       scheduledSwitches.delete(agentId);
+      clearOptimisticAccount(agentId);
       const tracked = agents.get(agentId);
       if (tracked) {
         tracked.pendingAccount = null;
@@ -537,7 +591,10 @@ export function observeAgents(
     tasksPillSigs.delete(id);
     subagentCounts.delete(id);
     pendingQuestionsByAgent.delete(id);
-    if (!options?.keepScheduled) scheduledSwitches.delete(id);
+    if (!options?.keepScheduled) {
+      scheduledSwitches.delete(id);
+      clearOptimisticAccount(id);
+    }
     lastPolledAt.delete(id);
     contextStore.delete(id);
     tasksStore.delete(id);
@@ -571,6 +628,9 @@ export function observeAgents(
     const old = agents.get(row.id);
     if ((old && old.account !== member.account) || (old?.pendingAccount && !member.pendingAccount)) {
       scheduledSwitches.delete(row.id);
+    }
+    if (optimisticAccounts.get(row.id)?.accountId === member.account) {
+      clearOptimisticAccount(row.id);
     }
     const sessionChanged = old !== undefined && old.sessionKey !== member.sessionKey;
     // A status change usually means a turn started or ended: context changes then.
@@ -821,6 +881,16 @@ export function observeAgents(
     switchTo,
     cancelScheduledSwitch,
     scheduledSwitchFor: (agentId: string) => scheduledSwitches.get(agentId) ?? null,
+    switchingTargetFor: (agentId: string) => switchingTargets.get(agentId) ?? null,
+    optimisticAccountFor: (agentId: string) => {
+      const entry = optimisticAccounts.get(agentId);
+      if (!entry) return null;
+      if (Date.now() >= entry.expiresAt) {
+        clearOptimisticAccount(agentId);
+        return null;
+      }
+      return entry.accountId;
+    },
     openAccountsScreen: (conversationId?: string | null) => openAccountsScreen(client, conversationId),
     stop() {
       if (stopped) return;
@@ -846,6 +916,11 @@ export function observeAgents(
       subagentCounts.clear();
       pendingQuestionsByAgent.clear();
       scheduledSwitches.clear();
+      switchingTargets.clear();
+      switchTokens.clear();
+      for (const timer of optimisticTimers.values()) clearTimeout(timer);
+      optimisticTimers.clear();
+      optimisticAccounts.clear();
       lastPolledAt.clear();
       sessionGen.clear();
       seenRecoveries.clear();

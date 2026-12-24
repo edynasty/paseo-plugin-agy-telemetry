@@ -32,7 +32,12 @@ import { applyPricingMode, readConversationDb } from "./database";
 import { getDesktopAppDataDir, listAllCliAppDataDirs } from "./paths";
 
 const DB_FILE_RE = /^[a-zA-Z0-9_-]+\.db$/;
-const SCAN_TTL_MS = 10_000;
+const SCAN_TTL_MS = 15_000;
+const YIELD_SLICE_MS = 12;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
 
 interface DiscoveredDb {
   conversationId: string;
@@ -51,9 +56,13 @@ interface ScannedCorpus {
 }
 
 let cachedCorpus: ScannedCorpus | null = null;
+let cacheGeneration = 0;
+const inflightCorpus = new Map<boolean, Promise<{ corpus: ScannedCorpus; scanMs: number }>>();
 
 export function clearDashboardCache(): void {
+  cacheGeneration += 1;
   cachedCorpus = null;
+  inflightCorpus.clear();
 }
 
 function listDbFiles(conversationsDir: string, source: "cli" | "app"): DiscoveredDb[] {
@@ -84,7 +93,10 @@ function listDbFiles(conversationsDir: string, source: "cli" | "app"): Discovere
   return out;
 }
 
-function getCorpus(includeDesktopApp: boolean, forceRefresh = false): { corpus: ScannedCorpus; scanMs: number } {
+async function getCorpus(
+  includeDesktopApp: boolean,
+  forceRefresh = false,
+): Promise<{ corpus: ScannedCorpus; scanMs: number }> {
   const now = Date.now();
   if (
     !forceRefresh &&
@@ -95,54 +107,84 @@ function getCorpus(includeDesktopApp: boolean, forceRefresh = false): { corpus: 
     return { corpus: cachedCorpus, scanMs: 0 };
   }
 
-  const startMs = Date.now();
-  const byConvId = new Map<string, DiscoveredDb>();
+  if (!forceRefresh) {
+    const existing = inflightCorpus.get(includeDesktopApp);
+    if (existing) return existing;
+  }
 
-  for (const cliDir of listAllCliAppDataDirs()) {
-    const cliFiles = listDbFiles(join(cliDir, "conversations"), "cli");
-    for (const f of cliFiles) {
-      const existing = byConvId.get(f.conversationId);
-      if (!existing || f.mtimeMs > existing.mtimeMs) {
-        byConvId.set(f.conversationId, f);
+  const gen = cacheGeneration;
+  const run = (async (): Promise<{ corpus: ScannedCorpus; scanMs: number }> => {
+    const startMs = Date.now();
+    const byConvId = new Map<string, DiscoveredDb>();
+
+    for (const cliDir of listAllCliAppDataDirs()) {
+      const cliFiles = listDbFiles(join(cliDir, "conversations"), "cli");
+      for (const f of cliFiles) {
+        const existing = byConvId.get(f.conversationId);
+        if (!existing || f.mtimeMs > existing.mtimeMs) {
+          byConvId.set(f.conversationId, f);
+        }
       }
     }
-  }
 
-  let appFiles: DiscoveredDb[] = [];
-  if (includeDesktopApp) {
-    appFiles = listDbFiles(join(getDesktopAppDataDir(), "conversations"), "app");
-    for (const f of appFiles) {
-      const existing = byConvId.get(f.conversationId);
-      // Prefer CLI entry unless Desktop DB does not exist in CLI at all.
-      if (!existing) byConvId.set(f.conversationId, f);
+    let appFiles: DiscoveredDb[] = [];
+    if (includeDesktopApp) {
+      appFiles = listDbFiles(join(getDesktopAppDataDir(), "conversations"), "app");
+      for (const f of appFiles) {
+        const existing = byConvId.get(f.conversationId);
+        // Prefer CLI entry unless Desktop DB does not exist in CLI at all.
+        if (!existing) byConvId.set(f.conversationId, f);
+      }
+    }
+
+    const allEvents: RequestEventRow[] = [];
+    let cliDbCount = 0;
+    let appDbCount = 0;
+    let sliceStart = Date.now();
+    for (const item of byConvId.values()) {
+      if (Date.now() - sliceStart >= YIELD_SLICE_MS) {
+        await yieldToEventLoop();
+        sliceStart = Date.now();
+      }
+      const parsed = readConversationDb(item.dbPath, item.source);
+      if (!parsed) continue;
+      if (item.source === "cli") cliDbCount += 1;
+      else appDbCount += 1;
+      for (const ev of parsed.baseEvents) {
+        allEvents.push(ev);
+      }
+    }
+
+    if (Date.now() - sliceStart >= YIELD_SLICE_MS) {
+      await yieldToEventLoop();
+    }
+    allEvents.sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0) || (a.stepIndex ?? 0) - (b.stepIndex ?? 0));
+
+    const builtAtMs = Date.now();
+    const corpus: ScannedCorpus = {
+      builtAtMs,
+      includeDesktopApp,
+      scannedDbs: cliDbCount + appDbCount,
+      cliDbCount,
+      appDbCount,
+      events: allEvents,
+    };
+    if (gen === cacheGeneration) {
+      cachedCorpus = corpus;
+    }
+    return { corpus, scanMs: builtAtMs - startMs };
+  })();
+
+  if (!forceRefresh) {
+    inflightCorpus.set(includeDesktopApp, run);
+  }
+  try {
+    return await run;
+  } finally {
+    if (inflightCorpus.get(includeDesktopApp) === run) {
+      inflightCorpus.delete(includeDesktopApp);
     }
   }
-
-  const allEvents: RequestEventRow[] = [];
-  let cliDbCount = 0;
-  let appDbCount = 0;
-  for (const item of byConvId.values()) {
-    const parsed = readConversationDb(item.dbPath, item.source);
-    if (!parsed) continue;
-    if (item.source === "cli") cliDbCount += 1;
-    else appDbCount += 1;
-    for (const ev of parsed.baseEvents) {
-      allEvents.push(ev);
-    }
-  }
-
-  allEvents.sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0) || (a.stepIndex ?? 0) - (b.stepIndex ?? 0));
-
-  const builtAtMs = Date.now();
-  cachedCorpus = {
-    builtAtMs,
-    includeDesktopApp,
-    scannedDbs: cliDbCount + appDbCount,
-    cliDbCount,
-    appDbCount,
-    events: allEvents,
-  };
-  return { corpus: cachedCorpus, scanMs: builtAtMs - startMs };
 }
 
 interface FilterSpec {
@@ -212,7 +254,7 @@ function filterEvents(
   return { sourceScoped, preEffortSelected, selected, startMs: bounds.start, endMs: bounds.end };
 }
 
-export function getDashboardSummary(
+export async function getDashboardSummary(
   input: {
     range: TimeRangeKey;
     source: SourceFilter;
@@ -225,9 +267,9 @@ export function getDashboardSummary(
     forceRefresh?: boolean;
   },
   includeDesktopApp: boolean,
-): DashboardSummaryResponse {
+): Promise<DashboardSummaryResponse> {
   const effectiveIncludeDesktop = includeDesktopApp || input.source === "app";
-  const { corpus, scanMs } = getCorpus(effectiveIncludeDesktop, Boolean(input.forceRefresh));
+  const { corpus, scanMs } = await getCorpus(effectiveIncludeDesktop, Boolean(input.forceRefresh));
   const pricingMode: PricingMode = input.pricingMode === "standard" ? "standard" : "promo";
   const { sourceScoped, selected, startMs, endMs } = filterEvents(corpus.events, {
     ...input,
@@ -361,7 +403,7 @@ export function getDashboardSummary(
 
 const EFFORT_RANK = new Map<string, number>(EFFORT_ORDER.map((eff, idx) => [eff, idx]));
 
-export function getRequestEvents(
+export async function getRequestEvents(
   input: {
     range: TimeRangeKey;
     source: SourceFilter;
@@ -379,7 +421,7 @@ export function getRequestEvents(
     forceRefresh?: boolean;
   },
   includeDesktopApp: boolean,
-): {
+): Promise<{
   total: number;
   page: number;
   pageSize: number;
@@ -387,9 +429,9 @@ export function getRequestEvents(
   availableModels: string[];
   availableResponseModels: string[];
   availableEfforts: string[];
-} {
+}> {
   const effectiveIncludeDesktop = includeDesktopApp || input.source === "app";
-  const { corpus } = getCorpus(effectiveIncludeDesktop, Boolean(input.forceRefresh));
+  const { corpus } = await getCorpus(effectiveIncludeDesktop, Boolean(input.forceRefresh));
   const pricingMode: PricingMode = input.pricingMode === "standard" ? "standard" : "promo";
   const { preEffortSelected, selected } = filterEvents(corpus.events, {
     ...input,
@@ -459,7 +501,7 @@ export function getRequestEvents(
   };
 }
 
-export function exportDashboardMarkdown(
+export async function exportDashboardMarkdown(
   input: {
     range: TimeRangeKey;
     source: SourceFilter;
@@ -473,8 +515,8 @@ export function exportDashboardMarkdown(
     conversationId?: string | null;
   },
   includeDesktopApp: boolean,
-): string {
-  const summary = getDashboardSummary(input, includeDesktopApp);
+): Promise<string> {
+  const summary = await getDashboardSummary(input, includeDesktopApp);
   const { kpis, responseModels, projects, efforts } = summary;
   const lines: string[] = [
     `# AGY Powertools 用量统计报告`,

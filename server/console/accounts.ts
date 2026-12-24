@@ -1296,6 +1296,14 @@ export class AccountService {
     return this.runtime.get(accountId)?.status ?? "unknown";
   }
 
+  /** Lightweight synchronous check whether cached quota is missing, timed out, or older than maxAgeMs. */
+  isQuotaStale(accountId: string, maxAgeMs: number): boolean {
+    const current = this.runtime.get(accountId);
+    if (!current || !current.checkedAt || usageTimedOut(current)) return true;
+    const parsed = Date.parse(current.checkedAt);
+    return !Number.isFinite(parsed) || Date.now() - parsed > maxAgeMs;
+  }
+
   /** Last known quota, probing first when nothing is known yet. */
   async quotaFor(accountId: string, maxAgeMs: number, options?: QuotaProbeOptions): Promise<RuntimeStatus & { timedOut?: boolean }> {
     checkSignal(options?.signal);

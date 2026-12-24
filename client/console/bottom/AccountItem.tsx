@@ -6,7 +6,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import {
   AGENT_ID_METADATA_KEY,
   SYSTEM_ACCOUNT_ID,
@@ -50,6 +50,14 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
     observation ? observation.subscribe : noopSubscribe,
     () => (agentId && observation ? observation.scheduledSwitchFor(agentId) : null),
   );
+  const switching = useSyncExternalStore(
+    observation ? observation.subscribe : noopSubscribe,
+    () => (agentId && observation ? observation.switchingTargetFor(agentId) : null),
+  );
+  const optimisticAccountId = useSyncExternalStore(
+    observation ? observation.subscribe : noopSubscribe,
+    () => (agentId && observation ? observation.optimisticAccountFor(agentId) : null),
+  );
   const popoverKey = agentId ? `account:${agentId}` : "account:none";
   const open = usePopoverOpen(popoverKey);
   const [expandedAccountId, setExpandedAccountId] = useState<string | null>(null);
@@ -64,8 +72,12 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
 
   const list = data.accounts;
   const currentAccountId = accountIdFromMetadata(composer.agent.metadata);
+  const effectiveAccountId =
+    optimisticAccountId && optimisticAccountId !== currentAccountId
+      ? optimisticAccountId
+      : currentAccountId;
   const scheduledTarget = pendingAccountIdFromMetadata(composer.agent.metadata) ?? scheduledLocal;
-  if (!liveIsAntigravity && !scheduledTarget) {
+  if (!liveIsAntigravity && !scheduledTarget && !switching) {
     return null;
   }
   const model = liveIsAntigravity ? (composer.agent.model ?? agentSnap?.model ?? null) : null;
@@ -77,28 +89,30 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
     return id === SYSTEM_ACCOUNT_ID ? t("systemName") : id;
   };
 
-  const current = list.find((account) => account.id === currentAccountId);
+  const current = list.find((account) => account.id === effectiveAccountId);
   const healthy = !current || (current.usable && current.status !== "signed-out");
-  const baseLabel = accountNameOf(currentAccountId);
-  const label =
-    scheduledTarget && scheduledTarget !== currentAccountId
+  const baseLabel = accountNameOf(effectiveAccountId);
+  const label = switching
+    ? `${baseLabel} → ${accountNameOf(switching.accountId)}`
+    : scheduledTarget && scheduledTarget !== effectiveAccountId
       ? `${baseLabel} → ${accountNameOf(scheduledTarget)}`
       : baseLabel;
   const buttonQuota = current && healthy ? tightestQuotaPercent(current, model, locale) : null;
   const fullQuota = current && healthy ? compactQuotaSummary(current, model, locale) : null;
 
-  const scheduledAccount = scheduledTarget ? list.find((account) => account.id === scheduledTarget) : undefined;
+  const nonAgyTargetId = switching?.accountId ?? scheduledTarget;
+  const scheduledAccount = nonAgyTargetId ? list.find((account) => account.id === nonAgyTargetId) : undefined;
   const scheduledHealthy = !scheduledAccount || (scheduledAccount.usable && scheduledAccount.status !== "signed-out");
   const scheduledQuota = scheduledAccount && scheduledHealthy ? tightestQuotaPercent(scheduledAccount, null, locale) : null;
   const scheduledFullQuota = scheduledAccount && scheduledHealthy ? compactQuotaSummary(scheduledAccount, null, locale) : null;
-  const switchHint = scheduledTarget ? t("switchAccountQueuedHint", { label: accountNameOf(scheduledTarget) }) : "";
-  const triggerQuota = liveIsAntigravity ? buttonQuota : scheduledTarget ? scheduledQuota : null;
+  const switchHint = nonAgyTargetId ? t("switchAccountQueuedHint", { label: accountNameOf(nonAgyTargetId) }) : "";
+  const triggerQuota = liveIsAntigravity ? buttonQuota : nonAgyTargetId ? scheduledQuota : null;
   const triggerHealthy = liveIsAntigravity ? healthy : scheduledHealthy;
   const triggerAccessibilityLabel = liveIsAntigravity
     ? healthy
       ? [t("pill"), label, fullQuota].filter(Boolean).join(", ")
       : t("pillSignedOut")
-    : [t("switchAccountTitle"), scheduledTarget ? accountNameOf(scheduledTarget) : null, scheduledFullQuota]
+    : [t("switchAccountTitle"), nonAgyTargetId ? accountNameOf(nonAgyTargetId) : null, scheduledFullQuota]
         .filter(Boolean)
         .join(", ");
 
@@ -176,11 +190,15 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
         compactSheet ? (
           liveIsAntigravity ? (
             <>
-              <Icon
-                name={healthy ? "UserRound" : "UserX"}
-                size={16}
-                color={healthy ? colors.foregroundMuted : colors.statusDanger}
-              />
+              {switching ? (
+                <ActivityIndicator size="small" color={colors.accent} />
+              ) : (
+                <Icon
+                  name={healthy ? "UserRound" : "UserX"}
+                  size={16}
+                  color={healthy ? colors.foregroundMuted : colors.statusDanger}
+                />
+              )}
               <Text
                 numberOfLines={1}
                 style={{
@@ -219,22 +237,26 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
             </>
           ) : (
             <>
-              <Icon
-                icon={ANTIGRAVITY_MARK}
-                size={16}
-                color={scheduledTarget ? colors.accent : colors.foregroundMuted}
-              />
+              {switching ? (
+                <ActivityIndicator size="small" color={colors.accent} />
+              ) : (
+                <Icon
+                  icon={ANTIGRAVITY_MARK}
+                  size={16}
+                  color={nonAgyTargetId ? colors.accent : colors.foregroundMuted}
+                />
+              )}
               <Text
                 numberOfLines={1}
                 style={{
                   ...font.body,
                   fontWeight: "500",
-                  color: scheduledTarget ? (scheduledHealthy ? colors.foreground : colors.statusDanger) : colors.foreground,
+                  color: nonAgyTargetId ? (scheduledHealthy ? colors.foreground : colors.statusDanger) : colors.foreground,
                   flex: 1,
                   minWidth: 0,
                 }}
               >
-                {scheduledTarget ? `${t("switchAccountRow")} · → ${accountNameOf(scheduledTarget)}` : t("switchAccountRow")}
+                {nonAgyTargetId ? `${t("switchAccountRow")} · → ${accountNameOf(nonAgyTargetId)}` : t("switchAccountRow")}
               </Text>
               {triggerQuota ? (
                 <View
@@ -263,11 +285,15 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
           )
         ) : liveIsAntigravity ? (
           <>
-            <Icon
-              name={healthy ? "UserRound" : "UserX"}
-              size={14}
-              color={healthy ? colors.foregroundMuted : colors.statusDanger}
-            />
+            {switching ? (
+              <ActivityIndicator size="small" color={colors.accent} />
+            ) : (
+              <Icon
+                name={healthy ? "UserRound" : "UserX"}
+                size={14}
+                color={healthy ? colors.foregroundMuted : colors.statusDanger}
+              />
+            )}
             <Text
               numberOfLines={1}
               style={{
@@ -287,7 +313,11 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
           </>
         ) : (
           <>
-            <Icon icon={ANTIGRAVITY_MARK} size={13} color={colors.accent} />
+            {switching ? (
+              <ActivityIndicator size="small" color={colors.accent} />
+            ) : (
+              <Icon icon={ANTIGRAVITY_MARK} size={13} color={colors.accent} />
+            )}
             <Text
               numberOfLines={1}
               style={{
@@ -296,7 +326,7 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
                 flexShrink: 1,
               }}
             >
-              {`→ ${accountNameOf(scheduledTarget ?? "")}`}
+              {`→ ${accountNameOf(nonAgyTargetId ?? "")}`}
             </Text>
             {scheduledQuota ? (
               <Text numberOfLines={1} style={{ ...font.small, ...tabular, color: colors.foregroundMuted }}>
@@ -338,10 +368,11 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
     >
       <View style={{ gap: 2 }}>
         {list.map((account) => {
-          const selected = liveIsAntigravity && account.id === currentAccountId;
+          const selected = liveIsAntigravity && account.id === effectiveAccountId;
           const queuedHere = scheduledTarget === account.id;
+          const switchingHere = switching?.accountId === account.id;
           const unavailable = !account.usable || account.status === "signed-out";
-          const disabled = liveIsAntigravity ? (selected && !scheduledTarget) || unavailable : queuedHere || unavailable;
+          const disabled = switchingHere || (liveIsAntigravity ? (selected && !scheduledTarget) || unavailable : queuedHere || unavailable);
           const display = displayLabel(account.label, t, account.kind);
           const duplicateName = (labelCounts.get(display.toLowerCase()) ?? 0) > 1;
           const disambiguator = duplicateName ? (account.email ?? account.id) : null;
@@ -507,7 +538,7 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
           );
         })}
 
-        {(liveIsAntigravity ? Boolean(scheduledTarget && scheduledTarget !== currentAccountId) : Boolean(scheduledTarget)) && scheduledTarget ? (
+        {(liveIsAntigravity ? Boolean(scheduledTarget && scheduledTarget !== effectiveAccountId) : Boolean(scheduledTarget)) && scheduledTarget ? (
           <>
             <View style={{ marginVertical: space.xs }}>
               <Divider colors={colors} />

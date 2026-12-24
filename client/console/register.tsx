@@ -129,6 +129,8 @@ export function registerAntigravityConsoleClient(client: PluginClientContext): R
     cancelScheduledSwitch: (agentId: string) =>
       activeObservation?.cancelScheduledSwitch(agentId) ?? Promise.resolve(),
     scheduledSwitchFor: (agentId: string) => activeObservation?.scheduledSwitchFor(agentId) ?? null,
+    switchingTargetFor: (agentId: string) => activeObservation?.switchingTargetFor(agentId) ?? null,
+    optimisticAccountFor: (agentId: string) => activeObservation?.optimisticAccountFor(agentId) ?? null,
     openAccountsScreen: (conversationId?: string | null) =>
       openAccountsScreen(client, conversationId),
     stop() {

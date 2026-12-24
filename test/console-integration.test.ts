@@ -27,6 +27,7 @@ import {
   resolveThresholdForModel,
 } from "../shared/auto-compact";
 import { inferContextWindowTokens } from "../server/adapters/builder";
+import { exportDashboardMarkdown, getDashboardSummary } from "../server/dashboard";
 import { windowForModel } from "../server/console/agyRecords";
 import { resolveActiveRate } from "../shared/pricing";
 import {
@@ -1331,5 +1332,155 @@ describe("antigravity-console integration", () => {
       if (prevGemini === undefined) delete process.env.ANTIGRAVITY_GEMINI_DIR;
       else process.env.ANTIGRAVITY_GEMINI_DIR = prevGemini;
     }
+  });
+
+  it("avoids blocking quotaFor probes during switchAgentAccount and serves dashboard APIs asynchronously", async () => {
+    const accA = "a11111111";
+    const records = new Map<string, { id: string; label: string; unsafeDetail: null }>([
+      [accA, { id: accA, label: "Account A", unsafeDetail: null }],
+    ]);
+    let hasFile = true;
+    let known: "signed-in" | "signed-out" | "unknown" = "signed-in";
+    let stale = true;
+    let quotaCalls = 0;
+    let bgRefreshCalls = 0;
+    let quotaResult: "signed-in" | "signed-out" = "signed-in";
+
+    const fakeService = {
+      store: {
+        get: (id: string) => records.get(id) ?? null,
+        isWritable: () => true,
+      },
+      init: async () => undefined,
+      assertAccountOpenable: () => undefined,
+      isSystemHidden: () => false,
+      isRemoving: () => false,
+      isUnsafe: () => false,
+      knownStatus: () => known,
+      isQuotaStale: () => stale,
+      refreshOne: async () => {
+        bgRefreshCalls += 1;
+      },
+      requireAccount: (id: string) => records.get(id) ?? null,
+      labelOf: (id: string) => records.get(id)?.label ?? id,
+      quotaFor: async () => {
+        quotaCalls += 1;
+        return { status: quotaResult, timedOut: false };
+      },
+      hasSignInFile: async () => hasFile,
+      ensureAccountProfile: async () => undefined,
+    };
+
+    const makeHost = () => {
+      const metadata: Record<string, unknown> = {};
+      return {
+        metadata,
+        paseo: {
+          agents: {
+            ref() {
+              return {
+                async refresh() {
+                  return {
+                    agent: {
+                      id: "omp-fast-switch",
+                      provider: "omp/google-ai-ultra/gemini-helium",
+                      model: "google-ai-ultra/gemini-helium",
+                      status: "idle",
+                      archivedAt: null,
+                      updatedAt: "2026-12-24T00:00:00.000Z",
+                      metadata: { ...metadata },
+                    },
+                  };
+                },
+                async setMetadata(patch: Record<string, unknown>) {
+                  for (const [k, v] of Object.entries(patch)) {
+                    if (v === null) delete metadata[k];
+                    else metadata[k] = v;
+                  }
+                },
+                async reload() {},
+              };
+            },
+          },
+        },
+      };
+    };
+
+    // 1. signed-in with stale quota -> skips quotaFor, triggers background refreshOne
+    const pending = new PendingSwitches(() => false);
+    const host1 = makeHost();
+    const res1 = await switchAgentAccount(host1.paseo as never, fakeService as never, pending, {
+      agentId: "omp-fast-switch",
+      accountId: accA,
+      when: "now",
+    });
+    assert.deepEqual(res1, { result: "scheduled", accountLabel: "Account A" });
+    assert.equal(quotaCalls, 0);
+    assert.equal(bgRefreshCalls, 1);
+
+    // 2. unknown status with sign-in file -> also skips blocking quotaFor
+    known = "unknown";
+    stale = false;
+    const host2 = makeHost();
+    const res2 = await switchAgentAccount(host2.paseo as never, fakeService as never, pending, {
+      agentId: "omp-fast-switch-2",
+      accountId: accA,
+      when: "now",
+    });
+    assert.deepEqual(res2, { result: "scheduled", accountLabel: "Account A" });
+    assert.equal(quotaCalls, 0);
+
+    // 3. missing sign-in file -> fails fast without calling quotaFor
+    hasFile = false;
+    known = "signed-out";
+    await assert.rejects(
+      switchAgentAccount(makeHost().paseo as never, fakeService as never, pending, {
+        agentId: "omp-fast-switch-3",
+        accountId: accA,
+        when: "now",
+      }),
+      /Sign in to/,
+    );
+    assert.equal(quotaCalls, 0);
+
+    // 4. signed-out with sign-in file -> probes quotaFor; recovers when signed-in, rejects when signed-out
+    hasFile = true;
+    quotaResult = "signed-in";
+    const res4 = await switchAgentAccount(makeHost().paseo as never, fakeService as never, pending, {
+      agentId: "omp-fast-switch-4",
+      accountId: accA,
+      when: "now",
+    });
+    assert.deepEqual(res4, { result: "scheduled", accountLabel: "Account A" });
+    assert.equal(quotaCalls, 1);
+
+    quotaResult = "signed-out";
+    await assert.rejects(
+      switchAgentAccount(makeHost().paseo as never, fakeService as never, pending, {
+        agentId: "omp-fast-switch-5",
+        accountId: accA,
+        when: "now",
+      }),
+      /Sign in to/,
+    );
+    assert.equal(quotaCalls, 2);
+    await pending.dispose();
+
+    // 5. Async dashboard APIs resolve cleanly
+    const summaryPromise = getDashboardSummary(
+      { range: "7d", source: "cli", pricingMode: "promo" },
+      false,
+    );
+    assert.ok(summaryPromise instanceof Promise);
+    const summary = await summaryPromise;
+    assert.ok(summary && typeof summary.meta.generatedAtMs === "number");
+
+    const mdPromise = exportDashboardMarkdown(
+      { range: "7d", source: "cli", currency: "USD", tokenUnit: "kmb", pricingMode: "promo" },
+      false,
+    );
+    assert.ok(mdPromise instanceof Promise);
+    const md = await mdPromise;
+    assert.ok(md.includes("# AGY Powertools"));
   });
 });

@@ -5,7 +5,7 @@ import {
   type PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import {
   AUTO_ACCOUNT_ID,
@@ -443,7 +443,8 @@ function QuotaOverview({
   const refresh = useRpc(refreshAccountsRpc);
   const setDefault = useRpc(setDefaultAccountRpc);
   const [refreshing, setRefreshing] = useState(false);
-  const [switching, setSwitching] = useState(false);
+  const [optimisticDefault, setOptimisticDefault] = useState<string | null>(null);
+  const defaultReqRef = useRef(0);
   const [now, setNow] = useState(Date.now);
   const [hoveredPaceId, setHoveredPaceId] = useState<string | null>(null);
   const [pinnedPaceId, setPinnedPaceId] = useState<string | null>(null);
@@ -460,7 +461,8 @@ function QuotaOverview({
 
   const accounts = data?.accounts ?? [];
   const signedInCount = accounts.filter((entry) => entry.usable && entry.status === "signed-in").length;
-  const isAuto = data?.defaultAccountId === AUTO_ACCOUNT_ID;
+  const effectiveDefaultId = optimisticDefault ?? data?.defaultAccountId;
+  const isAuto = effectiveDefaultId === AUTO_ACCOUNT_ID;
   const singleAccount = accounts.length === 1;
   const showAutoToggle = accounts.length > 1 || isAuto;
   const isRefreshing = refreshing || Boolean(data?.refreshing);
@@ -470,14 +472,14 @@ function QuotaOverview({
   );
 
   async function chooseDefault(accountId: typeof AUTO_ACCOUNT_ID | string) {
-    if (switching) return;
-    setSwitching(true);
+    const req = ++defaultReqRef.current;
+    setOptimisticDefault(accountId);
     try {
       accept(await setDefault({ accountId: accountId as typeof AUTO_ACCOUNT_ID }));
+      if (defaultReqRef.current === req) setOptimisticDefault(null);
     } catch (reason) {
+      if (defaultReqRef.current === req) setOptimisticDefault(null);
       toast.error(errorMessage(reason));
-    } finally {
-      setSwitching(false);
     }
   }
 
@@ -487,11 +489,11 @@ function QuotaOverview({
       account={account}
       colors={colors}
       singleAccount={singleAccount}
-      isSelectedDefault={!isAuto && data?.defaultAccountId === account.id}
+      isSelectedDefault={!isAuto && effectiveDefaultId === account.id}
       isResolvedAuto={isAuto && data?.resolvedDefaultAccountId === account.id}
       now={now}
       locale={locale}
-      busy={switching}
+      busy={false}
       paceHintOpen={hoveredPaceId === account.id || pinnedPaceId === account.id}
       onHoverPaceHint={(active) =>
         setHoveredPaceId((current) => (active ? account.id : current === account.id ? null : current))
@@ -652,7 +654,7 @@ function QuotaOverview({
         >
           <Pressable
             accessibilityRole="button"
-            disabled={switching}
+            disabled={false}
             onPress={() => {
               const fallbackTarget =
                 data.resolvedDefaultAccountId ??

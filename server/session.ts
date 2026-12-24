@@ -321,7 +321,7 @@ export async function resolveSessionTelemetryBatch(
   context: PluginHandlerContext,
 ): Promise<{ sessions: Record<string, SessionTelemetrySnapshot | null> }> {
   const uniqueIds = [...new Set(agentIds.filter(Boolean))];
-  const entries = await Promise.all(
+  const resolved = await Promise.all(
     uniqueIds.map(async (agentId) => {
       try {
         const ref = context.paseo.agents.ref(agentId);
@@ -330,55 +330,7 @@ export async function resolveSessionTelemetryBatch(
           const refreshed = await ref.refresh().catch(() => null);
           snapshot = refreshed?.agent ?? snapshot ?? null;
         }
-        if (!snapshot) return [agentId, null] as const;
-
-        const provider = String(snapshot.provider || snapshot.persistence?.provider || "").trim();
-        const persistenceMeta =
-          snapshot.persistence?.metadata && typeof snapshot.persistence.metadata === "object"
-            ? (snapshot.persistence.metadata as Record<string, unknown>)
-            : undefined;
-        const model =
-          snapshot.runtimeInfo?.model ??
-          snapshot.model ??
-          (typeof persistenceMeta?.model === "string" ? persistenceMeta.model : null);
-        const rawSnap = snapshot as unknown as {
-          runtimeInfo?: { thinkingOptionId?: string | null };
-          effectiveThinkingOptionId?: string | null;
-          thinkingOptionId?: string | null;
-        };
-        const snapshotEffort =
-          rawSnap.runtimeInfo?.thinkingOptionId ??
-          rawSnap.effectiveThinkingOptionId ??
-          rawSnap.thinkingOptionId ??
-          (typeof persistenceMeta?.thinkingOptionId === "string" ? persistenceMeta.thinkingOptionId : null);
-        const lastUsage = (snapshot.lastUsage ?? null) as PaseoLastUsage | null;
-        const convId = conversationIdFromPersistence(snapshot.persistence);
-
-        if (isAntigravityProvider(provider) || (!provider && convId && UUID_RE.test(convId))) {
-          const agy = convId ? buildSessionTelemetrySnapshot(agentId, convId, pricingMode, snapshotEffort) : null;
-          if (agy) return [agentId, agy] as const;
-          const fallback = readPaseoFallbackTelemetry({
-            agentId,
-            provider: provider || "antigravity",
-            model,
-            effort: snapshotEffort,
-            lastUsage,
-            pricingMode,
-            supportsDashboard: true,
-          });
-          return [agentId, fallback] as const;
-        }
-
-        const telemetry = resolveNonAgySessionTelemetry({
-          agentId,
-          provider,
-          persistence: snapshot.persistence,
-          model,
-          effort: snapshotEffort,
-          lastUsage,
-          pricingMode,
-        });
-        return [agentId, telemetry] as const;
+        return [agentId, snapshot ?? null] as const;
       } catch {
         return [agentId, null] as const;
       }
@@ -386,8 +338,70 @@ export async function resolveSessionTelemetryBatch(
   );
 
   const sessions: Record<string, SessionTelemetrySnapshot | null> = {};
-  for (const [id, data] of entries) {
-    sessions[id] = data;
+  let sliceStart = Date.now();
+  for (const [agentId, snapshot] of resolved) {
+    if (uniqueIds.length > 1 && Date.now() - sliceStart >= 12) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      sliceStart = Date.now();
+    }
+    try {
+      if (!snapshot) {
+        sessions[agentId] = null;
+        continue;
+      }
+
+      const provider = String(snapshot.provider || snapshot.persistence?.provider || "").trim();
+      const persistenceMeta =
+        snapshot.persistence?.metadata && typeof snapshot.persistence.metadata === "object"
+          ? (snapshot.persistence.metadata as Record<string, unknown>)
+          : undefined;
+      const model =
+        snapshot.runtimeInfo?.model ??
+        snapshot.model ??
+        (typeof persistenceMeta?.model === "string" ? persistenceMeta.model : null);
+      const rawSnap = snapshot as unknown as {
+        runtimeInfo?: { thinkingOptionId?: string | null };
+        effectiveThinkingOptionId?: string | null;
+        thinkingOptionId?: string | null;
+      };
+      const snapshotEffort =
+        rawSnap.runtimeInfo?.thinkingOptionId ??
+        rawSnap.effectiveThinkingOptionId ??
+        rawSnap.thinkingOptionId ??
+        (typeof persistenceMeta?.thinkingOptionId === "string" ? persistenceMeta.thinkingOptionId : null);
+      const lastUsage = (snapshot.lastUsage ?? null) as PaseoLastUsage | null;
+      const convId = conversationIdFromPersistence(snapshot.persistence);
+
+      if (isAntigravityProvider(provider) || (!provider && convId && UUID_RE.test(convId))) {
+        const agy = convId ? buildSessionTelemetrySnapshot(agentId, convId, pricingMode, snapshotEffort) : null;
+        if (agy) {
+          sessions[agentId] = agy;
+          continue;
+        }
+        sessions[agentId] = readPaseoFallbackTelemetry({
+          agentId,
+          provider: provider || "antigravity",
+          model,
+          effort: snapshotEffort,
+          lastUsage,
+          pricingMode,
+          supportsDashboard: true,
+        });
+        continue;
+      }
+
+      sessions[agentId] = resolveNonAgySessionTelemetry({
+        agentId,
+        provider,
+        persistence: snapshot.persistence,
+        model,
+        effort: snapshotEffort,
+        lastUsage,
+        pricingMode,
+      });
+    } catch {
+      sessions[agentId] = null;
+    }
   }
   return { sessions };
 }

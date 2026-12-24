@@ -156,6 +156,8 @@ export class PendingSwitches {
 
   problems() { return [...this.diagnostics]; }
 
+  isReloading(agentId: string): boolean { return this.reloading.has(agentId); }
+
   noteRetryableFailure(agentId: string, requestId?: string) {
     const attempt = this.reloading.get(agentId);
     if (attempt && (!requestId || attempt.requestId === requestId)) this.retryableFailedRequests.add(attempt.requestId);
@@ -1106,13 +1108,22 @@ async function validateSwitchTarget(service: AccountService, id: string, options
   checkSignal(options?.signal);
   const account = switchTarget(service, id);
   if (!account) return;
-  const quota = await service.quotaFor(id, 5 * 60_000, { skipPlan: true, ...options });
+  const hasFile = await service.hasSignInFile(id);
   checkSignal(options?.signal);
-  if (quota.timedOut) throw new AccountWaitTimeout();
-  const signedIn = quota.status !== "signed-out" && await service.hasSignInFile(id);
-  checkSignal(options?.signal);
-  if (!signedIn) {
+  if (!hasFile) {
     throw new InvalidSwitchTarget(`Sign in to "${service.labelOf(id)}" before moving an agent to it.`);
+  }
+  const known = service.knownStatus?.(id) ?? "unknown";
+  if (known === "signed-out") {
+    const quota = await service.quotaFor(id, 5 * 60_000, { skipPlan: true, ...options });
+    checkSignal(options?.signal);
+    if (quota.timedOut) throw new AccountWaitTimeout();
+    if (quota.status === "signed-out") {
+      throw new InvalidSwitchTarget(`Sign in to "${service.labelOf(id)}" before moving an agent to it.`);
+    }
+  } else if (service.isQuotaStale?.(id, 5 * 60_000) && typeof service.refreshOne === "function") {
+    // Refresh stale quota in the background without blocking account switching.
+    void service.refreshOne(id, { skipPlan: true }).catch(() => undefined);
   }
   switchTarget(service, id);
 }
@@ -1258,6 +1269,9 @@ export async function switchAgentAccount(
         }
       }
       throw new Error(`"${accountLabel}" could not open this agent: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (pending.openedAccount(agentId) === targetId && !pending.inflightIntent(agentId)) {
+      return { result: "switched", accountLabel };
     }
     const reopened = await handle.refresh();
     if (reopened && !reopened.agent.archivedAt && pending.openedAccount(agentId) === targetId &&
@@ -2021,7 +2035,10 @@ export function registerHooks(
           workspaceDefault || hasDefaultSourceMarker || switchNeedsDefault ||
           accountId !== expectedEffective || accountId !== previousAccount || redirect || marker || createdAuto);
         const watchDelivery = needsIntentPersistence || request.reason === "refresh";
-        using feed = !history && watchDelivery && typeof handle.subscribe === "function" ? pending.acquireFeed(paseo) : undefined;
+        using feed =
+          !history && watchDelivery && !pending.isReloading(agentId) && typeof handle.subscribe === "function"
+            ? pending.acquireFeed(paseo)
+            : undefined;
         let subscribeFeed = true;
         if (feed) {
           try { await waitForSignal(feed.ready, signal, Math.min(300, Math.max(0, deadline - Date.now()))); }
