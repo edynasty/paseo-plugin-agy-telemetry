@@ -185,37 +185,126 @@ function readHooksFile(filePath: string): AgyHooksFile {
   return res.ok ? res.hooks : {};
 }
 
-function listActionsContainBrakeHook(actions: unknown): boolean {
-  if (!Array.isArray(actions)) return false;
+export function extractBrakeHookScriptPath(command: string): string | null {
+  if (typeof command !== "string" || !command.includes(HOOK_SCRIPT_BASENAME)) {
+    return null;
+  }
+  const tokens: string[] = [];
+  const re = /"((?:\\.|[^"\\])*)"|'([^']*)'|(\S+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(command)) !== null) {
+    const raw =
+      match[1] !== undefined
+        ? match[1].replace(/\\(["\\])/g, "$1")
+        : match[2] !== undefined
+          ? match[2]
+          : match[3];
+    if (raw) tokens.push(raw);
+  }
+  const found = tokens.find(
+    (tok) =>
+      tok === HOOK_SCRIPT_BASENAME ||
+      tok.endsWith(`/${HOOK_SCRIPT_BASENAME}`) ||
+      tok.endsWith(`\\${HOOK_SCRIPT_BASENAME}`),
+  );
+  if (!found) return null;
+  if (found.startsWith("~/")) {
+    return path.join(os.homedir(), found.slice(2));
+  }
+  return found;
+}
+
+function collectBrakeHookCommands(actions: unknown, out: string[]): void {
+  if (!Array.isArray(actions)) return;
   for (const item of actions) {
     if (!item || typeof item !== "object") continue;
     const action = item as AgyHookAction;
     if (typeof action.command === "string" && action.command.includes(HOOK_SCRIPT_BASENAME)) {
-      return true;
+      out.push(action.command);
     }
-    if (Array.isArray(action.hooks) && listActionsContainBrakeHook(action.hooks)) {
-      return true;
+    if (Array.isArray(action.hooks)) {
+      collectBrakeHookCommands(action.hooks, out);
     }
   }
-  return false;
 }
 
-export function hasAutoCompactHook(hooks: AgyHooksFile): boolean {
-  // Legacy / top-level PreInvocation format
-  if (listActionsContainBrakeHook(hooks.PreInvocation)) {
-    return true;
-  }
+export interface AutoCompactHookInspection {
+  registered: boolean;
+  healthy: boolean;
+  scriptPath: string | null;
+}
 
-  // Native Antigravity named-group hooks.json format:
-  // { "<groupName>": { "PreInvocation": [{ "type": "command", "command": "...", "timeout": 5 }] } }
+export function inspectAutoCompactHook(hooks: AgyHooksFile): AutoCompactHookInspection {
+  const commands: string[] = [];
+  collectBrakeHookCommands(hooks.PreInvocation, commands);
   for (const entry of Object.values(hooks)) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const group = entry as AgyHookGroup;
-    if (listActionsContainBrakeHook(group.PreInvocation)) {
-      return true;
+    collectBrakeHookCommands(group.PreInvocation, commands);
+  }
+  if (commands.length === 0) {
+    return { registered: false, healthy: false, scriptPath: null };
+  }
+  let firstScriptPath: string | null = null;
+  for (const cmd of commands) {
+    const scriptPath = extractBrakeHookScriptPath(cmd);
+    if (scriptPath && firstScriptPath === null) {
+      firstScriptPath = scriptPath;
+    }
+    if (scriptPath && fs.existsSync(scriptPath)) {
+      return { registered: true, healthy: true, scriptPath };
     }
   }
-  return false;
+  return { registered: true, healthy: false, scriptPath: firstScriptPath };
+}
+
+export function hasAutoCompactHook(hooks: AgyHooksFile): boolean {
+  return inspectAutoCompactHook(hooks).registered;
+}
+
+function stripBrokenBrakeActions(actions: unknown): AgyHookAction[] {
+  if (!Array.isArray(actions)) return [];
+  const kept: AgyHookAction[] = [];
+  for (const item of actions) {
+    if (!item || typeof item !== "object") {
+      kept.push(item as AgyHookAction);
+      continue;
+    }
+    const action = item as AgyHookAction;
+    if (typeof action.command === "string" && action.command.includes(HOOK_SCRIPT_BASENAME)) {
+      const scriptPath = extractBrakeHookScriptPath(action.command);
+      if (!scriptPath || !fs.existsSync(scriptPath)) {
+        continue;
+      }
+    }
+    if (Array.isArray(action.hooks)) {
+      const nextNested = stripBrokenBrakeActions(action.hooks);
+      if (nextNested.length === 0 && !action.command) {
+        continue;
+      }
+      kept.push({ ...action, hooks: nextNested });
+      continue;
+    }
+    kept.push(action);
+  }
+  return kept;
+}
+
+function stripBrokenBrakeHooks(hooks: AgyHooksFile): AgyHooksFile {
+  const next: AgyHooksFile = { ...hooks };
+  if (Array.isArray(next.PreInvocation)) {
+    const cleaned = stripBrokenBrakeActions(next.PreInvocation);
+    if (cleaned.length > 0) next.PreInvocation = cleaned;
+    else delete next.PreInvocation;
+  }
+  for (const [key, entry] of Object.entries(next)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const group = entry as AgyHookGroup;
+    if (!Array.isArray(group.PreInvocation)) continue;
+    const cleaned = stripBrokenBrakeActions(group.PreInvocation);
+    next[key] = { ...group, PreInvocation: cleaned };
+  }
+  return next;
 }
 
 function materializeHookScriptToDataDir(sourcePath: string | null): string {
@@ -248,7 +337,8 @@ function materializeHookScriptToDataDir(sourcePath: string | null): string {
 export function syncInstalledHookScript(): void {
   try {
     const installedPath = getInstalledHookScriptPath();
-    if (!fs.existsSync(installedPath)) return;
+    const hookInspection = inspectAutoCompactHook(readHooksFile(getHooksFilePath()));
+    if (!fs.existsSync(installedPath) && hookInspection.scriptPath !== installedPath) return;
     const bundledPath = resolveBundledHookScriptPath();
     materializeHookScriptToDataDir(bundledPath);
   } catch (err) {
@@ -260,11 +350,12 @@ export async function getAutoCompactStatus() {
   const hooksFilePath = getHooksFilePath();
   const bundledScriptPath = resolveBundledHookScriptPath();
   const hooks = readHooksFile(hooksFilePath);
+  const hookInspection = inspectAutoCompactHook(hooks);
   const cfg = readConfig();
   const agyVersion = detectAgyVersion();
 
   return {
-    hookInstalled: hasAutoCompactHook(hooks),
+    hookInstalled: hookInspection.healthy,
     hooksFilePath: toDisplayPath(hooksFilePath),
     hookScriptPath: toDisplayPath(bundledScriptPath ?? getInstalledHookScriptPath()),
     configFilePath: toDisplayPath(getConfigPath()),
@@ -289,7 +380,8 @@ export async function installAutoCompactHook() {
     };
   }
   const hooks = hooksRead.hooks;
-  if (hasAutoCompactHook(hooks)) {
+  const hookInspection = inspectAutoCompactHook(hooks);
+  if (hookInspection.healthy) {
     const stablePath = materializeHookScriptToDataDir(bundledScriptPath);
     return {
       hookInstalled: true,
@@ -299,22 +391,24 @@ export async function installAutoCompactHook() {
     };
   }
 
+  const repairedBroken = hookInspection.registered;
   const stableScriptPath = materializeHookScriptToDataDir(bundledScriptPath);
   const nodeBin = resolveNodeBinary();
   const command = `${quoteCommandArg(nodeBin)} ${quoteCommandArg(stableScriptPath)}`;
 
+  const cleanedHooks = repairedBroken ? stripBrokenBrakeHooks(hooks) : hooks;
   const existingGroup =
-    hooks[HOOK_GROUP_NAME] &&
-    typeof hooks[HOOK_GROUP_NAME] === "object" &&
-    !Array.isArray(hooks[HOOK_GROUP_NAME])
-      ? (hooks[HOOK_GROUP_NAME] as AgyHookGroup)
+    cleanedHooks[HOOK_GROUP_NAME] &&
+    typeof cleanedHooks[HOOK_GROUP_NAME] === "object" &&
+    !Array.isArray(cleanedHooks[HOOK_GROUP_NAME])
+      ? (cleanedHooks[HOOK_GROUP_NAME] as AgyHookGroup)
       : {};
   const existingPre = Array.isArray(existingGroup.PreInvocation)
     ? existingGroup.PreInvocation
     : [];
 
   const nextHooks: AgyHooksFile = {
-    ...hooks,
+    ...cleanedHooks,
     [HOOK_GROUP_NAME]: {
       ...existingGroup,
       PreInvocation: [
@@ -365,11 +459,15 @@ export async function installAutoCompactHook() {
   }
   fs.renameSync(tmpPath, resolvedHooksPath);
 
-  console.log(`[agy-auto-compact] Registered PreInvocation hook in ${hooksFilePath}`);
+  console.log(
+    `[agy-auto-compact] ${repairedBroken ? "Repaired" : "Registered"} PreInvocation hook in ${hooksFilePath}`,
+  );
   return {
     hookInstalled: true,
     code: "installed" as const,
     hookScriptPath: toDisplayPath(stableScriptPath),
-    message: "AGY PreInvocation hook installed.",
+    message: repairedBroken
+      ? "Repaired broken AGY PreInvocation hook path."
+      : "AGY PreInvocation hook installed.",
   };
 }

@@ -626,6 +626,26 @@ export function AutoCompactSettingsSection({
 
         <ConsoleSettingsRow
           visual={visual}
+          label="回合开始前超限先压缩"
+          hint="发新消息开始本轮前，若历史上下文已超阈值（非 /compact 且不含新附图片），先暂停自动压缩再继续处理本条请求；需已挂载 PreInvocation Hook。"
+          disabled={saving || !acConfig.enabled}
+        >
+          <ConsoleSwitch
+            visual={visual}
+            label="回合开始前超限先压缩"
+            value={acConfig.turnStartCompact}
+            disabled={saving || !acConfig.enabled}
+            onValueChange={(turnStartCompact) =>
+              void savePatch(
+                { turnStartCompact },
+                turnStartCompact ? "已开启回合开始前超限先压缩" : "已关闭回合开始前超限先压缩",
+              )
+            }
+          />
+        </ConsoleSettingsRow>
+
+        <ConsoleSettingsRow
+          visual={visual}
           label="长任务中途刹车压缩并自动续跑"
           hint="多步工具调用中途超过阈值时，在步骤间隙安全暂停、压缩并自动接着完成剩余任务。"
           disabled={saving || !acConfig.enabled}
@@ -793,6 +813,7 @@ export function AutoCompactSettingsSection({
                   thresholdTokens: DEFAULT_THRESHOLD_TOKENS,
                   modelThresholds: {},
                   nativeAutoCompact: true,
+                  turnStartCompact: true,
                   midTurnBrake: true,
                   endOfTurnCompact: true,
                   cooldownMs: 90_000,
@@ -853,7 +874,7 @@ export function AutoCompactSettingsSection({
           hint={
             acStatus.hookInstalled
               ? acStatus.hooksFilePath
-              : `未检测到挂载（${acStatus.hooksFilePath}），长任务中途刹车不会触发。`
+              : `未检测到有效挂载（${acStatus.hooksFilePath}），回合前压缩与长任务中途刹车不会触发。`
           }
         >
           {acStatus.hookInstalled ? (

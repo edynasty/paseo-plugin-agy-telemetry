@@ -153,8 +153,10 @@ export class PluginLeaseController {
     const existing = readLeaseRecord(this.channel);
     const live = isLeaseRecordLive(existing, now);
 
-    // Check legacy pre-lease standalone plugin (only when no live lease record exists and we aren't already owner).
-    if (!live && !this.ownedBySelf && this.legacyMarkerExists()) {
+    // Check legacy pre-lease standalone plugin only when NO owner.json exists at all.
+    // If an owner.json record already exists on disk (even if stale/dead after a crash),
+    // the leftover marker came from a lease-aware plugin and must NOT block reclaiming ownership.
+    if (existing === null && !live && !this.ownedBySelf && this.legacyMarkerExists()) {
       const status: PluginLeaseStatus = {
         channel: this.channel,
         pluginId: this.pluginId,

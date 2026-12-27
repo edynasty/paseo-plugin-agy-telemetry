@@ -874,6 +874,21 @@ export function AutoCompactSettingsScreen({ theme, layout }: PluginSurfaceProps)
           />
 
           <SettingsSwitch
+            label={t("settings.strategy.turnStartLabel")}
+            hint={t("settings.strategy.turnStartHint")}
+            value={values.turnStartCompact}
+            disabled={settings.saving || !values.enabled}
+            onValueChange={(next) => {
+              void savePatch(
+                { turnStartCompact: next },
+                next
+                  ? t("settings.strategy.toastTurnStartOn")
+                  : t("settings.strategy.toastTurnStartOff"),
+              );
+            }}
+          />
+
+          <SettingsSwitch
             label={t("settings.strategy.midTurnLabel")}
             hint={t("settings.strategy.midTurnHint")}
             value={values.midTurnBrake}

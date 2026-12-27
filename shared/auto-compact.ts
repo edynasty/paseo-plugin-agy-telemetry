@@ -100,6 +100,7 @@ export const autoCompactConfigSchema = z.object({
   thresholdTokens: thresholdTokensSchema.default(DEFAULT_THRESHOLD_TOKENS),
   modelThresholds: z.record(z.string().trim().min(1).max(120), thresholdTokensSchema).default({}),
   nativeAutoCompact: z.boolean().default(true),
+  turnStartCompact: z.boolean().default(true),
   midTurnBrake: z.boolean().default(true),
   endOfTurnCompact: z.boolean().default(true),
   cooldownMs: z.number().int().min(10_000).max(600_000).default(90_000),

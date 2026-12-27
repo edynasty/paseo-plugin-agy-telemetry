@@ -112,6 +112,7 @@ export const autoCompactSettingsSchema = z.object({
   thresholdTokens: thresholdTokensSchema.default(DEFAULT_THRESHOLD_TOKENS),
   modelThresholds: z.record(z.string().trim().min(1).max(120), thresholdTokensSchema).default({}),
   nativeAutoCompact: z.boolean().default(true),
+  turnStartCompact: z.boolean().default(true),
   midTurnBrake: z.boolean().default(true),
   endOfTurnCompact: z.boolean().default(true),
   cooldownMs: z.number().int().min(10_000).max(600_000).default(90_000),
@@ -124,7 +125,7 @@ export type AutoCompactSettingsValues = z.infer<typeof autoCompactSettingsSchema
 export const autoCompactSettings = defineSettings({
   id: "auto-compact",
   scope: "host",
-  version: 3,
+  version: 4,
   schema: autoCompactSettingsSchema,
   migrate(values, fromVersion) {
     if (values && typeof values === "object" && !Array.isArray(values)) {
@@ -134,6 +135,9 @@ export const autoCompactSettings = defineSettings({
       }
       if (fromVersion < 3 && (record.modelThresholds === undefined || record.modelThresholds === null)) {
         record.modelThresholds = {};
+      }
+      if (fromVersion < 4 && record.turnStartCompact === undefined) {
+        record.turnStartCompact = true;
       }
       return record;
     }

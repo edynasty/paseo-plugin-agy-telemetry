@@ -486,6 +486,30 @@ describe("antigravity-console integration", () => {
       assert.equal(second.isOwner, true);
       assert.equal(second.legacyExternalActive, false);
       integrated.stop();
+
+      // Crashed lease-aware plugin leaves BOTH dead owner.json and brake-hook-active:
+      // restarting MUST reclaim ownership instead of self-locking as legacy.
+      writeFileSync(markerPath, "");
+      writeFileSync(
+        join(legacyDir, "owner.json"),
+        JSON.stringify({
+          pluginId: "agy-telemetry",
+          pid: 99999999,
+          priority: 100,
+          startedAtMs: Date.now() - 3_600_000,
+          updatedAtMs: Date.now() - 3_600_000,
+        }),
+      );
+      const recovered = new PluginLeaseController({
+        channel: "paseo-agy-auto-compact",
+        pluginId: "agy-telemetry",
+        priority: 100,
+        legacyMarkerFile: "brake-hook-active",
+      });
+      const reclaimed = recovered.start();
+      assert.equal(reclaimed.isOwner, true);
+      assert.equal(reclaimed.legacyExternalActive, false);
+      recovered.stop();
     } finally {
       if (prevPaseo === undefined) delete process.env.PASEO_HOME;
       else process.env.PASEO_HOME = prevPaseo;
@@ -1326,6 +1350,38 @@ describe("antigravity-console integration", () => {
       const updated = JSON.parse(readFileSync(hooksPath, "utf8")) as Record<string, unknown>;
       assert.ok("other" in updated);
       assert.ok("paseo-agy-auto-compact" in updated);
+
+      // Broken hook script path is detected as unhealthy and repaired cleanly on reinstall
+      writeFileSync(
+        hooksPath,
+        JSON.stringify({
+          other: { PreInvocation: [{ type: "command", command: "echo keep", timeout: 5 }] },
+          "paseo-agy-auto-compact": {
+            PreInvocation: [
+              {
+                type: "command",
+                command: "node /tmp/deleted-dir-123/agy-pre-invocation-brake.mjs",
+                timeout: 5,
+              },
+            ],
+          },
+        }),
+        "utf8",
+      );
+      const repaired = await installAutoCompactHook();
+      assert.equal(repaired.hookInstalled, true);
+      assert.equal(repaired.code, "installed");
+      const repairedJson = JSON.parse(readFileSync(hooksPath, "utf8")) as Record<
+        string,
+        { PreInvocation?: Array<{ command: string }> }
+      >;
+      assert.equal(repairedJson.other?.PreInvocation?.[0]?.command, "echo keep");
+      assert.equal(repairedJson["paseo-agy-auto-compact"]?.PreInvocation?.length, 1);
+      assert.ok(
+        repairedJson["paseo-agy-auto-compact"]?.PreInvocation?.[0]?.command.includes(
+          "plugin-data/paseo-agy-auto-compact/agy-pre-invocation-brake.mjs",
+        ),
+      );
     } finally {
       if (prevPaseo === undefined) delete process.env.PASEO_HOME;
       else process.env.PASEO_HOME = prevPaseo;

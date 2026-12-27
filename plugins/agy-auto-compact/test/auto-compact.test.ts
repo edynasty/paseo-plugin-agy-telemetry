@@ -89,6 +89,8 @@ function runHook(
     conversationId?: string;
     firstLine?: Record<string, unknown>;
     inputTokens?: number;
+    invocationNum?: number;
+    trailingRows?: Record<string, unknown>[];
   },
 ) {
   const transcriptPath = path.join(tmp, `transcript-${options?.conversationId ?? sessionId}-${step}.jsonl`);
@@ -99,6 +101,7 @@ function runHook(
     step_index: step,
     input_tokens: options?.inputTokens ?? 400_000,
   });
+  if (options?.trailingRows) rows.push(...options.trailingRows);
   fs.writeFileSync(transcriptPath, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`);
   const result = spawnSync(process.execPath, [
     fileURLToPath(new URL("../scripts/agy-pre-invocation-brake.mjs", import.meta.url)),
@@ -107,7 +110,7 @@ function runHook(
     env: { ...process.env, PASEO_AGENT_ID: event.agent.id },
     input: JSON.stringify({
       hookEventName: "PreInvocation",
-      invocationNum: 1,
+      invocationNum: options?.invocationNum ?? 1,
       conversationId: options?.conversationId ?? sessionId,
       transcriptPath,
     }),
@@ -597,4 +600,147 @@ test("installAutoCompactHook refuses corrupted hooks.json and creates .bak backu
     if (prevGeminiDir === undefined) delete process.env.ANTIGRAVITY_GEMINI_DIR;
     else process.env.ANTIGRAVITY_GEMINI_DIR = prevGeminiDir;
   }
+});
+
+test("broken hooks.json script path reports hookInstalled=false and installAutoCompactHook repairs it", async () => {
+  const prevGeminiDir = process.env.ANTIGRAVITY_GEMINI_DIR;
+  const geminiDir = path.join(tmp, ".gemini-broken");
+  const configDir = path.join(geminiDir, "config");
+  const hooksPath = path.join(configDir, "hooks.json");
+  fs.mkdirSync(configDir, { recursive: true });
+  process.env.ANTIGRAVITY_GEMINI_DIR = geminiDir;
+  try {
+    fs.writeFileSync(
+      hooksPath,
+      JSON.stringify(
+        {
+          otherGroup: {
+            PreInvocation: [{ type: "command", command: "echo keep", timeout: 5 }],
+          },
+          "paseo-agy-auto-compact": {
+            PreInvocation: [
+              {
+                type: "command",
+                command: "node /tmp/nonexistent-dir-xyz/agy-pre-invocation-brake.mjs",
+                timeout: 5,
+              },
+            ],
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const before = await getAutoCompactStatus();
+    assert.equal(before.hookInstalled, false);
+
+    const repaired = await installAutoCompactHook();
+    assert.equal(repaired.hookInstalled, true);
+    assert.equal(repaired.code, "installed");
+    assert.equal(fs.existsSync(getInstalledHookScriptPath()), true);
+
+    const parsed = JSON.parse(fs.readFileSync(hooksPath, "utf8")) as Record<
+      string,
+      { PreInvocation?: Array<{ command: string }> }
+    >;
+    assert.equal(parsed.otherGroup?.PreInvocation?.[0]?.command, "echo keep");
+    assert.equal(parsed["paseo-agy-auto-compact"]?.PreInvocation?.length, 1);
+    assert.ok(
+      parsed["paseo-agy-auto-compact"]?.PreInvocation?.[0]?.command.includes(
+        getInstalledHookScriptPath(),
+      ),
+    );
+
+    const after = await getAutoCompactStatus();
+    assert.equal(after.hookInstalled, true);
+  } finally {
+    if (prevGeminiDir === undefined) delete process.env.ANTIGRAVITY_GEMINI_DIR;
+    else process.env.ANTIGRAVITY_GEMINI_DIR = prevGeminiDir;
+  }
+});
+
+test("turnStartCompact brakes before first LLM call when enabled and respects toggle, /compact, and media guards", async () => {
+  // Enabled by default: text-only user prompt when context >= threshold brakes at invocationNum 0
+  const braked = runHook(90, {
+    invocationNum: 0,
+    inputTokens: 420_000,
+    trailingRows: [
+      {
+        type: "USER_INPUT",
+        step_index: 91,
+        content: "<USER_REQUEST>\n继续排查这个问题\n</USER_REQUEST>",
+      },
+    ],
+  });
+  assert.equal(braked.terminationBehavior, "terminate");
+  const marker = readBrakeMarker(sessionId);
+  assert.equal(marker?.invocationNum, 0);
+  assert.equal(marker?.stepIndex, 91);
+
+  // handleTurnAfter catches the turn-start brake marker and sends /compact resume
+  const sent: string[] = [];
+  await handleTurnAfter(
+    event,
+    contextFor(async (text) => {
+      sent.push(text);
+    }),
+  );
+  assert.deepEqual(sent, [DEFAULT_RESUME_PROMPT]);
+  assert.equal(readBrakeMarker(sessionId), null);
+
+  // Clear cooldown to test individual turn-start guards
+  writeCooldown(sessionId, { lastBrakeAt: 0, lastCompactSentAt: 0, lastBrakeStepIndex: -1 });
+
+  // Explicit /compact prompt is never braked at turn start
+  assert.deepEqual(
+    runHook(92, {
+      invocationNum: 0,
+      inputTokens: 420_000,
+      trailingRows: [
+        {
+          type: "USER_INPUT",
+          step_index: 93,
+          content: "<USER_REQUEST>\n/compact keep summary\n</USER_REQUEST>",
+        },
+      ],
+    }),
+    {},
+  );
+
+  // Image attachment prompt is never braked before the model sees the image
+  assert.deepEqual(
+    runHook(94, {
+      invocationNum: 0,
+      inputTokens: 420_000,
+      trailingRows: [
+        {
+          type: "USER_INPUT",
+          step_index: 95,
+          content: "<USER_REQUEST>\n看看这张图\n</USER_REQUEST>",
+          media: [{ mime_type: "image/png", uri: "/tmp/screenshot.png" }],
+        },
+      ],
+    }),
+    {},
+  );
+
+  // Disabling turnStartCompact skips invocationNum 0 while keeping midTurnBrake active at invocationNum 1
+  syncSettingsToConfig({ ...readConfig(), turnStartCompact: false, midTurnBrake: true });
+  assert.deepEqual(
+    runHook(96, {
+      invocationNum: 0,
+      inputTokens: 420_000,
+      trailingRows: [
+        {
+          type: "USER_INPUT",
+          step_index: 97,
+          content: "<USER_REQUEST>\n普通问题\n</USER_REQUEST>",
+        },
+      ],
+    }),
+    {},
+  );
+  assert.equal(runHook(98, { invocationNum: 1, inputTokens: 420_000 }).terminationBehavior, "terminate");
 });

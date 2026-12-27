@@ -1043,29 +1043,88 @@ export function AgentContextItem({
             <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted, flex: 1 }}>
               {[
                 acConfig.nativeAutoCompact && acStatus.nativeOverrideSupported ? "原生覆盖" : null,
-                acConfig.midTurnBrake ? (acStatus.hookInstalled ? "中途刹车" : "未装刹车Hook") : null,
+                acConfig.turnStartCompact
+                  ? acStatus.hookInstalled
+                    ? "回合前先压缩"
+                    : "未装刹车Hook"
+                  : null,
+                acConfig.midTurnBrake
+                  ? acStatus.hookInstalled
+                    ? "中途刹车"
+                    : !acConfig.turnStartCompact
+                      ? "未装刹车Hook"
+                      : null
+                  : null,
                 acConfig.endOfTurnCompact ? "回合末兜底" : null,
               ]
                 .filter(Boolean)
                 .join(" · ") || "所有策略已关闭"}
             </Text>
-            {acConfig.midTurnBrake && !acStatus.hookInstalled ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={installingHook}
-                onPress={() => void handleInstallHook()}
-                style={{
-                  paddingHorizontal: 8,
-                  paddingVertical: 3,
-                  borderRadius: radius.sm,
-                  backgroundColor: tint(colors.accent, 0.14),
-                }}
-              >
-                <Text style={{ fontSize: 11, fontWeight: "600", color: colors.accent }}>
-                  {installingHook ? "安装中…" : "安装 Hook"}
-                </Text>
-              </Pressable>
-            ) : null}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              {acConfig.enabled ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={savingCompact}
+                  onPress={() => {
+                    if (savingCompact) return;
+                    setSavingCompact(true);
+                    const next = !acConfig.turnStartCompact;
+                    void autoCompact
+                      .save({ turnStartCompact: next })
+                      .then(() => {
+                        toast.show(
+                          next ? "已开启回合开始前先压缩" : "已关闭回合开始前先压缩",
+                          { variant: next ? "success" : "info" },
+                        );
+                      })
+                      .catch((reason) => {
+                        toast.error(errorMessage(reason));
+                      })
+                      .finally(() => {
+                        setSavingCompact(false);
+                      });
+                  }}
+                  style={{
+                    paddingHorizontal: 7,
+                    paddingVertical: 3,
+                    borderRadius: radius.sm,
+                    borderWidth: 1,
+                    borderColor: acConfig.turnStartCompact ? colors.accent : colors.border,
+                    backgroundColor: acConfig.turnStartCompact
+                      ? tint(colors.accent, 0.14)
+                      : "transparent",
+                    opacity: savingCompact ? 0.5 : 1,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 10,
+                      fontWeight: "600",
+                      color: acConfig.turnStartCompact ? colors.accent : colors.foregroundMuted,
+                    }}
+                  >
+                    {acConfig.turnStartCompact ? "开轮先压 ✓" : "开轮先压"}
+                  </Text>
+                </Pressable>
+              ) : null}
+              {(acConfig.midTurnBrake || acConfig.turnStartCompact) && !acStatus.hookInstalled ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={installingHook}
+                  onPress={() => void handleInstallHook()}
+                  style={{
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: radius.sm,
+                    backgroundColor: tint(colors.accent, 0.14),
+                  }}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: colors.accent }}>
+                    {installingHook ? "修复中…" : "挂载/修复 Hook"}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
           </View>
         </View>
       ) : null}

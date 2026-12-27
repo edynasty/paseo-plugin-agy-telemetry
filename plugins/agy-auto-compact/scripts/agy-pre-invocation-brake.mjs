@@ -17,6 +17,7 @@ const DEFAULT_CONFIG = {
   thresholdTokens: 384000,
   modelThresholds: {},
   nativeAutoCompact: true,
+  turnStartCompact: true,
   midTurnBrake: true,
   cooldownMs: 90_000,
   debug: false,
@@ -154,6 +155,17 @@ function readStdinJson(timeoutMs = 800) {
   });
 }
 
+function extractUserRequestText(row) {
+  const raw =
+    typeof row?.content === "string"
+      ? row.content
+      : typeof row?.text === "string"
+        ? row.text
+        : "";
+  const match = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(raw);
+  return (match ? match[1] : raw).trim();
+}
+
 function readLatestTokenUsage(transcriptPath) {
   const fd = fs.openSync(transcriptPath, "r");
   try {
@@ -167,6 +179,7 @@ function readLatestTokenUsage(transcriptPath) {
     // Drop possibly truncated first line if we didn't read from byte 0
     if (start > 0 && lines.length > 0) lines.shift();
 
+    let pendingUserInput = null;
     for (let i = lines.length - 1; i >= 0; i--) {
       const line = lines[i].trim();
       if (!line) continue;
@@ -176,9 +189,31 @@ function readLatestTokenUsage(transcriptPath) {
       } catch {
         continue;
       }
+      if (row.type === "USER_INPUT" && pendingUserInput === null) {
+        const rawContent =
+          typeof row.content === "string"
+            ? row.content
+            : typeof row.text === "string"
+              ? row.text
+              : "";
+        const text = extractUserRequestText(row);
+        pendingUserInput = {
+          stepIndex: Number(row.step_index ?? -1),
+          isCompactCommand: /^\s*\/compact(?:\s|$)/i.test(text),
+          hasMedia:
+            (Array.isArray(row.media) && row.media.length > 0) ||
+            /<ADDITIONAL_METADATA>[\s\S]*?The user has uploaded \d+ image/i.test(rawContent),
+        };
+        continue;
+      }
       if (row.type === "CHECKPOINT") {
         // Just compacted; no post-compaction planner response yet.
-        return { justCompacted: true, usedTokens: 0, stepIndex: row.step_index ?? -1 };
+        return {
+          justCompacted: true,
+          usedTokens: 0,
+          stepIndex: row.step_index ?? -1,
+          pendingUserInput,
+        };
       }
       if (row.type === "PLANNER_RESPONSE") {
         const input = Number(row.input_tokens || 0);
@@ -188,6 +223,7 @@ function readLatestTokenUsage(transcriptPath) {
           justCompacted: false,
           usedTokens: input + cacheRead + output,
           stepIndex: Number(row.step_index ?? -1),
+          pendingUserInput,
         };
       }
     }
@@ -265,7 +301,7 @@ async function main() {
   }
 
   const config = readConfig();
-  if (!config.enabled || !config.midTurnBrake) {
+  if (!config.enabled || (!config.midTurnBrake && !config.turnStartCompact)) {
     process.stdout.write("{}\n");
     return;
   }
@@ -279,10 +315,18 @@ async function main() {
 
   const conversationId = payload.conversationId;
   const transcriptPath = payload.transcriptPath;
-  const invocationNum = Number(payload.invocationNum ?? 0);
+  const invocationNum =
+    payload.invocationNum === undefined || payload.invocationNum === null
+      ? 0
+      : Number(payload.invocationNum);
 
-  // Only brake mid-turn (invocationNum >= 1), never on the first LLM call of a user prompt or /compact turn.
-  if (!conversationId || !transcriptPath || invocationNum < 1) {
+  if (!conversationId || !transcriptPath || !Number.isFinite(invocationNum) || invocationNum < 0) {
+    process.stdout.write("{}\n");
+    return;
+  }
+
+  const isTurnStart = invocationNum === 0;
+  if (isTurnStart ? !config.turnStartCompact : !config.midTurnBrake) {
     process.stdout.write("{}\n");
     return;
   }
@@ -332,6 +376,26 @@ async function main() {
     return;
   }
 
+  // On turn start (invocationNum === 0), never interrupt explicit /compact commands
+  // or user messages carrying fresh media attachments before the model has seen them.
+  if (isTurnStart && usage.pendingUserInput) {
+    if (usage.pendingUserInput.isCompactCommand) {
+      if (config.debug) logLine(`skip pre-turn /compact conv=${conversationId}`);
+      process.stdout.write("{}\n");
+      return;
+    }
+    if (usage.pendingUserInput.hasMedia) {
+      if (config.debug) logLine(`skip pre-turn media conv=${conversationId}`);
+      process.stdout.write("{}\n");
+      return;
+    }
+  }
+
+  const brakeStepIndex =
+    isTurnStart && usage.pendingUserInput && usage.pendingUserInput.stepIndex >= 0
+      ? usage.pendingUserInput.stepIndex
+      : usage.stepIndex;
+
   const threshold = Number(override ? override.thresholdTokens : resolveThresholdForModel(config, agentState?.model));
 
   // When Paseo injected native AGY_CLI_AUTO_COMPACT_OVERRIDE for a supported AGY >= 1.5.32 session
@@ -351,7 +415,7 @@ async function main() {
 
   if (config.debug) {
     logLine(
-      `check conv=${conversationId} inv=${invocationNum} step=${usage.stepIndex} used=${usage.usedTokens} threshold=${threshold} effective=${effectiveThreshold} native=${nativeThreshold ?? "off"}`,
+      `check conv=${conversationId} inv=${invocationNum} step=${brakeStepIndex} used=${usage.usedTokens} threshold=${threshold} effective=${effectiveThreshold} native=${nativeThreshold ?? "off"}`,
     );
   }
 
@@ -367,10 +431,10 @@ async function main() {
     (cooldown.lastBrakeAt && now - cooldown.lastBrakeAt < unconsumedBrakeCooldownMs) ||
     (cooldown.lastCompactSentAt && now - cooldown.lastCompactSentAt < config.cooldownMs) ||
     (typeof cooldown.lastBrakeStepIndex === "number" &&
-      cooldown.lastBrakeStepIndex === usage.stepIndex)
+      cooldown.lastBrakeStepIndex === brakeStepIndex)
   ) {
     if (config.debug) {
-      logLine(`skip cooldown conv=${conversationId} step=${usage.stepIndex}`);
+      logLine(`skip cooldown conv=${conversationId} step=${brakeStepIndex}`);
     }
     process.stdout.write("{}\n");
     return;
@@ -381,25 +445,29 @@ async function main() {
     conversationId,
     usedTokens: usage.usedTokens,
     thresholdTokens: effectiveThreshold,
-    stepIndex: usage.stepIndex,
+    stepIndex: brakeStepIndex,
     invocationNum,
     timestamp: now,
   });
   writeJsonAtomic(path.join(COOLDOWN_DIR, `${safeId(conversationId)}.json`), {
     ...cooldown,
     lastBrakeAt: now,
-    lastBrakeStepIndex: usage.stepIndex,
+    lastBrakeStepIndex: brakeStepIndex,
   });
 
   logLine(
-    `BRAKE conv=${conversationId} inv=${invocationNum} step=${usage.stepIndex} used=${usage.usedTokens} >= ${effectiveThreshold}`,
+    `BRAKE conv=${conversationId} phase=${isTurnStart ? "turn-start" : "mid-turn"} inv=${invocationNum} step=${brakeStepIndex} used=${usage.usedTokens} >= ${effectiveThreshold}`,
   );
+
+  const systemMessage = isTurnStart
+    ? `[paseo-agy-auto-compact] Context already reached ${usage.usedTokens.toLocaleString("en-US")} tokens (>= ${effectiveThreshold.toLocaleString("en-US")}) before starting the latest user request; pausing safely for automatic /compact and immediate handling of the pending request.`
+    : `[paseo-agy-auto-compact] Context reached ${usage.usedTokens.toLocaleString("en-US")} tokens (>= ${effectiveThreshold.toLocaleString("en-US")}); pausing safely between steps for automatic /compact and resume.`;
 
   const out = {
     injectSteps: [
       {
         systemMessage: {
-          systemMessage: `[paseo-agy-auto-compact] Context reached ${usage.usedTokens.toLocaleString("en-US")} tokens (>= ${effectiveThreshold.toLocaleString("en-US")}); pausing safely between steps for automatic /compact and resume.`,
+          systemMessage,
         },
       },
     ],

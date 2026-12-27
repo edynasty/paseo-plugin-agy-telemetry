@@ -20,6 +20,7 @@ export interface AutoCompactConfig {
   thresholdTokens: number;
   modelThresholds: Record<string, number>;
   nativeAutoCompact: boolean;
+  turnStartCompact: boolean;
   midTurnBrake: boolean;
   endOfTurnCompact: boolean;
   cooldownMs: number;
@@ -51,6 +52,7 @@ export const DEFAULT_CONFIG: AutoCompactConfig = {
   thresholdTokens: DEFAULT_THRESHOLD_TOKENS,
   modelThresholds: {},
   nativeAutoCompact: true,
+  turnStartCompact: true,
   midTurnBrake: true,
   endOfTurnCompact: true,
   cooldownMs: 90_000,
@@ -282,6 +284,7 @@ export function syncSettingsToConfig(values: AutoCompactSettingsValues): AutoCom
     thresholdTokens: values.thresholdTokens,
     modelThresholds: sanitizeModelThresholds(values.modelThresholds),
     nativeAutoCompact: values.nativeAutoCompact,
+    turnStartCompact: values.turnStartCompact,
     midTurnBrake: values.midTurnBrake,
     endOfTurnCompact: values.endOfTurnCompact,
     cooldownMs: values.cooldownMs,

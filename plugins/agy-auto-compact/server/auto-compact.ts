@@ -269,6 +269,7 @@ export async function handleAgentOpenBefore(
 
   const prevState = readAgentState(request.agentId);
   let refreshedModel: string | null = null;
+  let refreshedSessionId: string | null = null;
   if (context?.paseo) {
     try {
       const snap = (await context.paseo.agents.ref(request.agentId).refresh())?.agent as
@@ -276,6 +277,7 @@ export async function handleAgentOpenBefore(
         | undefined;
       if (snap && isAntigravityProvider(snap.provider)) {
         refreshedModel = snap.model ?? snap.runtimeInfo?.model ?? null;
+        refreshedSessionId = extractAgySessionId(snap);
       }
     } catch {
       // Ignore refresh failures during open hook
@@ -293,6 +295,7 @@ export async function handleAgentOpenBefore(
     try {
       mergeAgentState(request.agentId, {
         background: request.background,
+        ...(refreshedSessionId ? { sessionId: refreshedSessionId } : {}),
         model,
         nativeThresholdTokens: null,
       });
@@ -310,6 +313,7 @@ export async function handleAgentOpenBefore(
   try {
     mergeAgentState(request.agentId, {
       background: request.background,
+      ...(refreshedSessionId ? { sessionId: refreshedSessionId } : {}),
       model,
       nativeThresholdTokens,
     });

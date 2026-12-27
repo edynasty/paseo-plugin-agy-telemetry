@@ -54,7 +54,7 @@ export default function contribute(server: PluginServerContext) {
     if (next.status === "ready") {
       syncSettingsToConfig(next.values);
       console.log(
-        `[agy-auto-compact] Settings updated (enabled=${next.values.enabled}, thresholdTokens=${next.values.thresholdTokens}, nativeAutoCompact=${next.values.nativeAutoCompact}, midTurnBrake=${next.values.midTurnBrake}, endOfTurnCompact=${next.values.endOfTurnCompact})`,
+        `[agy-auto-compact] Settings updated (enabled=${next.values.enabled}, thresholdTokens=${next.values.thresholdTokens}, nativeAutoCompact=${next.values.nativeAutoCompact}, turnStartCompact=${next.values.turnStartCompact}, midTurnBrake=${next.values.midTurnBrake}, endOfTurnCompact=${next.values.endOfTurnCompact})`,
       );
     }
   });
