@@ -43,12 +43,18 @@ import {
   extractEffortFromModel,
   normalizeEffort,
   resolveRequestSpeed,
+  resolveSessionLastActivityMs,
   robustPeakTps,
   summarizeEfforts,
   summarizeParentModelsWithVariants,
   summarizeResponseModelsFlat,
 } from "../shared/analytics-math";
-import { formatProviderDisplayName, type RequestEventRow, type SessionTelemetrySnapshot } from "../shared/contracts";
+import {
+  formatProviderDisplayName,
+  SessionTelemetrySnapshotSchema,
+  type RequestEventRow,
+  type SessionTelemetrySnapshot,
+} from "../shared/contracts";
 import {
   formatComposerActionLabel,
   formatCurrency,
@@ -643,6 +649,7 @@ function makeSessionSnapshot(
     byResponseModel: [],
     context: null,
     subagents: null,
+    lastActivityMs: updatedAtMs,
     updatedAtMs,
   };
 }
@@ -841,6 +848,105 @@ describe("telemetry-store", () => {
     );
     // Even without getComposers, provider mismatch guard prevents OMP leaking into Devin
     assert.equal(store.resolveComposerSession(brandNewDevinComposer), null);
+  });
+
+  it("disambiguates identical non-AGY composers using active status and visible tab tracking", () => {
+    const store = new TelemetryStore();
+    const idleSnap = {
+      ...makeSessionSnapshot("806e2a0a-3280-4263-9f9c-b1496802a72b", "806e2a0a-3280-4263-9f9c-b1496802a72b", 5000),
+      provider: "lumencortex",
+      providerLabel: "LumenCortex",
+    };
+    const closedSnap = {
+      ...makeSessionSnapshot("b79f5c39-6370-4b60-a7b0-7b88b786fff5", "b79f5c39-6370-4b60-a7b0-7b88b786fff5", 3000),
+      provider: "lumencortex",
+      providerLabel: "LumenCortex",
+    };
+    const otherLcSnap = {
+      ...makeSessionSnapshot("54be93d5-2870-47e6-8067-3c2722ac4338", "54be93d5-2870-47e6-8067-3c2722ac4338", 2000),
+      provider: "lumencortex",
+      providerLabel: "LumenCortex",
+    };
+
+    store.trackAgentsBatch([
+      { id: idleSnap.agentId, provider: "lumencortex", status: "idle" },
+      { id: closedSnap.agentId, provider: "lumencortex", status: "closed" },
+      { id: otherLcSnap.agentId, provider: "lumencortex", status: "closed" },
+    ]);
+    store.setSessionsBatch([
+      [idleSnap.agentId, idleSnap],
+      [closedSnap.agentId, closedSnap],
+      [otherLcSnap.agentId, otherLcSnap],
+    ]);
+
+    const sharedComposer = {
+      context: "agent",
+      prompt: "",
+      agent: {
+        provider: "lumencortex",
+        model: "local/deepseek-v4.1-flash",
+        mode: "full",
+        thinking: "max",
+        options: { auto_accept: true },
+        metadata: {},
+      },
+    };
+    const otherLcComposer = {
+      context: "agent",
+      prompt: "",
+      agent: {
+        provider: "lumencortex",
+        model: "local-anthropic/claude-sonnet-5-6",
+        mode: "full",
+        thinking: "xhigh",
+        options: { auto_accept: true },
+        metadata: {},
+      },
+    };
+
+    // Simulate non-identical object references returned by client.composers({ agentId })
+    const getComposers = (id: string) =>
+      id === idleSnap.agentId || id === closedSnap.agentId
+        ? [{ ...sharedComposer }]
+        : id === otherLcSnap.agentId
+          ? [{ ...otherLcComposer }]
+          : [];
+
+    // 1. Even before visible tab tracking mounts, live (idle) agent wins over closed duplicate
+    assert.equal(store.resolveComposerAgentId({ ...sharedComposer }, getComposers, null), idleSnap.agentId);
+
+    // 2. When the user explicitly opens the closed agent's tab, visible tab tracking resolves to the closed agent
+    store.mountVisibleAgent(closedSnap.agentId);
+    assert.equal(store.resolveComposerAgentId({ ...sharedComposer }, getComposers, null), closedSnap.agentId);
+    store.unmountVisibleAgent(closedSnap.agentId);
+
+    // 3. When two idle agents share identical config in different workspaces, visible tab tracking resolves the mounted one
+    store.trackAgent(closedSnap.agentId, { provider: "lumencortex", status: "idle" });
+    assert.equal(store.resolveComposerAgentId({ ...sharedComposer }, getComposers, null), null);
+    store.mountVisibleAgent(idleSnap.agentId);
+    assert.equal(store.resolveComposerAgentId({ ...sharedComposer }, getComposers, null), idleSnap.agentId);
+
+    // 4. Even if client.composers({ agentId }) returns [] for the visible agent, a single compatible visible tab resolves cleanly
+    assert.equal(store.resolveComposerAgentId({ ...sharedComposer }, () => [], null), idleSnap.agentId);
+
+    // 5. Cross-provider composer must STILL NOT match the visible lumencortex agent when getComposers returns []
+    const ompComposer = {
+      context: "agent",
+      prompt: "",
+      agent: {
+        provider: "omp",
+        model: "local/combo/gpt-6.3-astra",
+        mode: "full",
+        thinking: "max",
+        options: {},
+        metadata: {},
+      },
+    };
+    assert.equal(store.resolveComposerAgentId(ompComposer, () => [], null), null);
+
+    // 6. Split pane with two identical visible agents returns null without lockedAgentId (no blind guessing)
+    store.mountVisibleAgent(closedSnap.agentId);
+    assert.equal(store.resolveComposerAgentId({ ...sharedComposer }, () => [], null), null);
   });
 
   it("prefers the last non-compactor response model in adapter snapshots", () => {
@@ -1062,6 +1168,134 @@ describe("observe-agents", () => {
     }
   });
 
+  it("registers an invisible addComposerPillItem tracker and propagates agent status updates into telemetryStore", async () => {
+    const { telemetryStore } = await import("../client/store");
+    telemetryStore.clear();
+
+    let registeredTracker: { id: string; Component: (props: any) => any } | null = null;
+    let trackerRemoved = false;
+    let pushUpdate: ((msg: any) => void) | null = null;
+
+    const mockClient = {
+      async rpc(def: { id?: string }) {
+        if (def === sessionTelemetryBatchRpc) {
+          return {
+            sessions: {
+              "lc-idle": {
+                ...makeSessionSnapshot("lc-idle", "lc-idle", 2000),
+                provider: "lumencortex",
+                providerLabel: "LumenCortex",
+              },
+              "lc-closed": {
+                ...makeSessionSnapshot("lc-closed", "lc-closed", 1000),
+                provider: "lumencortex",
+                providerLabel: "LumenCortex",
+              },
+            },
+          };
+        }
+        return {
+          status: "ready",
+          values: {
+            currency: "USD",
+            tokenUnit: "kmb",
+            pricingMode: "promo",
+            includeDesktopApp: true,
+            showSpeedPill: true,
+            speedPillPlacement: "composer",
+            showContextPill: false,
+          },
+        };
+      },
+      paseo: {
+        agents: {
+          async list() {
+            return {
+              subscription: {
+                subscribe(handlers: {
+                  snapshot: (evt: { entries: Array<{ agent: any }> }) => void;
+                  update: (msg: any) => void;
+                }) {
+                  pushUpdate = handlers.update;
+                  handlers.snapshot({
+                    entries: [
+                      { agent: { id: "lc-idle", workspaceId: "ws-1", provider: "lumencortex", status: "idle" } },
+                      { agent: { id: "lc-closed", workspaceId: "ws-2", provider: "lumencortex", status: "closed" } },
+                    ],
+                  });
+                  return () => {};
+                },
+                async release() {},
+              },
+            };
+          },
+        },
+      },
+      addComposerPill() {
+        return { update() {}, remove() {} };
+      },
+      addComposerPillItem(contrib: { id: string; Component: (props: any) => any }) {
+        registeredTracker = contrib;
+        return () => {
+          trackerRemoved = true;
+        };
+      },
+      addHeaderButton() {
+        return { update() {}, remove() {} };
+      },
+    } as unknown as PluginClientContext;
+
+    const DummyPopover = () => null;
+    const stop = observeAgents(mockClient, {
+      SessionStatsPopover: DummyPopover,
+      ContextBreakdownPopover: DummyPopover,
+    });
+
+    try {
+      await flushMicrotasks(12);
+      assert.ok(registeredTracker, "expected observeAgents to register addComposerPillItem visibility tracker");
+
+      const sharedComposer = {
+        context: "agent",
+        prompt: "",
+        agent: {
+          provider: "lumencortex",
+          model: "local/deepseek-v4.1-flash",
+          mode: "full",
+          thinking: "max",
+          options: { auto_accept: true },
+          metadata: {},
+        },
+      };
+      const getComposers = (id: string) =>
+        id === "lc-idle" || id === "lc-closed" ? [{ ...sharedComposer }] : [];
+
+      // Status metadata from snapshot lets lc-idle resolve over lc-closed immediately
+      assert.equal(telemetryStore.resolveComposerAgentId({ ...sharedComposer }, getComposers, null), "lc-idle");
+
+      // Status transitions delivered via agent_update also update store metadata
+      pushUpdate!({
+        type: "agent_update",
+        payload: {
+          kind: "upsert",
+          agent: { id: "lc-idle", workspaceId: "ws-1", provider: "lumencortex", status: "closed" },
+        },
+      });
+      pushUpdate!({
+        type: "agent_update",
+        payload: {
+          kind: "upsert",
+          agent: { id: "lc-closed", workspaceId: "ws-2", provider: "lumencortex", status: "idle" },
+        },
+      });
+      assert.equal(telemetryStore.resolveComposerAgentId({ ...sharedComposer }, getComposers, null), "lc-closed");
+    } finally {
+      stop();
+      assert.equal(trackerRemoved, true);
+      telemetryStore.clear();
+    }
+  });
+
   it("populates workspaceActiveAgents and registers header buttons across multiple workspaces when speedPillPlacement is header", async () => {
     const { telemetryStore } = await import("../client/store");
     telemetryStore.clear();
@@ -1199,6 +1433,7 @@ describe("multi-provider formatters, pricing & adapters", () => {
     assert.equal(formatProviderDisplayName("codex"), "Codex");
     assert.equal(formatProviderDisplayName("opencode"), "OpenCode");
     assert.equal(formatProviderDisplayName("claude"), "Claude");
+    assert.equal(formatProviderDisplayName("lumencortex"), "LumenCortex");
 
     assert.equal(
       formatSpeedTriggerLabel(
@@ -2165,6 +2400,245 @@ describe("multi-provider formatters, pricing & adapters", () => {
       assert.equal(fb.peakTps, null);
       assert.equal(fb.modelTimeMs, 1_200_000);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("tracks lastActivityMs accurately across basic, standard fallback, turn timers, and native adapters", () => {
+    const dir = mkdtempSync(join(tmpdir(), "paseo-last-activity-"));
+    const { sqlite, openWritable } = createTestSqlite();
+    clearTurnTracker();
+    clearClaudeCache();
+
+    try {
+      // 1. basic tier fallback (e.g. lumencortex with contextWindow-only lastUsage)
+      const lcDbPath = join(dir, "lc.db");
+      const lcDb = openWritable(lcDbPath);
+      lcDb.exec(`
+        CREATE TABLE timeline_scopes (id INTEGER PRIMARY KEY, agent_id TEXT, subagent_id TEXT);
+        CREATE TABLE timeline_rows (scope_id INTEGER, seq_start INTEGER, retired_by INTEGER, item_type TEXT, turn_id TEXT, row TEXT);
+      `);
+      const tUser = Date.parse("2026-12-26T04:36:33.000Z");
+      const tReason = Date.parse("2026-12-26T04:38:00.000Z");
+      const tTool = Date.parse("2026-12-26T04:40:00.000Z");
+      const tNullTurnAssistant = Date.parse("2026-12-26T04:42:57.000Z");
+      const tSwitch = Date.parse("2026-12-26T04:45:00.000Z");
+
+      lcDb.prepare("INSERT INTO timeline_scopes VALUES (?, ?, ?)").run(1, "lc-agent", null);
+      lcDb.prepare("INSERT INTO timeline_rows VALUES (?, ?, ?, ?, ?, ?)").run(
+        1, 0, null, "user_message", "t1", JSON.stringify({ timestamp: new Date(tUser).toISOString() }),
+      );
+      lcDb.prepare("INSERT INTO timeline_rows VALUES (?, ?, ?, ?, ?, ?)").run(
+        1, 1, null, "reasoning", "t1", JSON.stringify({ timestamp: new Date(tReason).toISOString() }),
+      );
+      lcDb.prepare("INSERT INTO timeline_rows VALUES (?, ?, ?, ?, ?, ?)").run(
+        1, 2, null, "tool_call", "t1", JSON.stringify({ timestamp: new Date(tTool).toISOString() }),
+      );
+      lcDb.prepare("INSERT INTO timeline_rows VALUES (?, ?, ?, ?, ?, ?)").run(
+        1, 3, null, "assistant_message", null, JSON.stringify({ timestamp: new Date(tNullTurnAssistant).toISOString() }),
+      );
+      lcDb.prepare("INSERT INTO timeline_rows VALUES (?, ?, ?, ?, ?, ?)").run(
+        1, 4, null, "provider_switch", null, JSON.stringify({ timestamp: new Date(tSwitch).toISOString() }),
+      );
+
+      // 2. basic tier fallback with ONLY a user_message row (no model activity yet)
+      lcDb.prepare("INSERT INTO timeline_scopes VALUES (?, ?, ?)").run(2, "lc-user-only", null);
+      lcDb.prepare("INSERT INTO timeline_rows VALUES (?, ?, ?, ?, ?, ?)").run(
+        2, 0, null, "user_message", "t1", JSON.stringify({ timestamp: new Date(tUser).toISOString() }),
+      );
+      lcDb.close();
+
+      const lcSnap = readPaseoFallbackTelemetry({
+        agentId: "lc-agent",
+        provider: "lumencortex",
+        model: "local-anthropic/claude-sonnet-5-6",
+        lastUsage: { contextWindowMaxTokens: 384_000, contextWindowUsedTokens: 326_469 },
+        pricingMode: "promo",
+        fallbackUpdatedAtMs: Date.parse("2026-12-26T04:50:00.000Z"),
+        dbPath: lcDbPath,
+        sqlite,
+      });
+      assert.ok(lcSnap);
+      assert.equal(lcSnap.telemetryTier, "basic");
+      assert.equal(lcSnap.providerLabel, "LumenCortex");
+      assert.equal(lcSnap.lastActivityMs, tNullTurnAssistant);
+      assert.equal(resolveSessionLastActivityMs(lcSnap), tNullTurnAssistant);
+
+      const userOnlySnap = readPaseoFallbackTelemetry({
+        agentId: "lc-user-only",
+        provider: "lumencortex",
+        model: "local-anthropic/claude-sonnet-5-6",
+        lastUsage: null,
+        pricingMode: "promo",
+        dbPath: lcDbPath,
+        sqlite,
+      });
+      assert.ok(userOnlySnap);
+      assert.equal(userOnlySnap.telemetryTier, "basic");
+      assert.equal(userOnlySnap.lastActivityMs, null);
+      assert.equal(resolveSessionLastActivityMs(userOnlySnap), null);
+
+      // 3. recordTurnEnd without prior recordTurnStart
+      const tEndOk = Date.parse("2026-12-26T04:43:29.000Z");
+      const tEndFail = Date.parse("2026-12-26T04:44:00.000Z");
+      recordTurnEnd("turn-ok-only", tEndOk, false);
+      const turnOkSnap = readPaseoFallbackTelemetry({
+        agentId: "turn-ok-only",
+        provider: "lumencortex",
+        model: "local-anthropic/claude-sonnet-5-6",
+        lastUsage: null,
+        pricingMode: "promo",
+        dbPath: join(dir, "missing.db"),
+        sqlite,
+      });
+      assert.ok(turnOkSnap);
+      assert.equal(turnOkSnap.lastActivityMs, tEndOk);
+
+      recordTurnEnd("turn-fail-only", tEndFail, true);
+      const turnFailSnap = readPaseoFallbackTelemetry({
+        agentId: "turn-fail-only",
+        provider: "lumencortex",
+        model: "local-anthropic/claude-sonnet-5-6",
+        lastUsage: { inputTokens: 100, outputTokens: 20 },
+        pricingMode: "promo",
+        dbPath: join(dir, "missing.db"),
+        sqlite,
+      });
+      assert.ok(turnFailSnap);
+      assert.equal(turnFailSnap.lastActivityMs, null);
+
+      // 4. standard tier fallback without DB or turn timer must NOT fabricate Date.now()
+      const stdNoTs = readPaseoFallbackTelemetry({
+        agentId: "std-no-ts",
+        provider: "copilot",
+        model: "gpt-4o",
+        lastUsage: { inputTokens: 500, cachedInputTokens: 200, outputTokens: 50 },
+        pricingMode: "promo",
+        dbPath: join(dir, "missing.db"),
+        sqlite,
+      });
+      assert.ok(stdNoTs);
+      assert.equal(stdNoTs.telemetryTier, "standard");
+      assert.equal(stdNoTs.lastActivityMs, null);
+      assert.equal(stdNoTs.recentSeries[0]?.timestampMs, null);
+      assert.equal(resolveSessionLastActivityMs(stdNoTs), null);
+
+      const fallbackTs = Date.parse("2026-12-26T04:41:00.000Z");
+      const stdWithFallback = readPaseoFallbackTelemetry({
+        agentId: "std-with-fallback",
+        provider: "copilot",
+        model: "gpt-4o",
+        lastUsage: { inputTokens: 500, cachedInputTokens: 200, outputTokens: 50 },
+        pricingMode: "promo",
+        fallbackUpdatedAtMs: fallbackTs,
+        dbPath: join(dir, "missing.db"),
+        sqlite,
+      });
+      assert.ok(stdWithFallback);
+      assert.equal(stdWithFallback.telemetryTier, "standard");
+      assert.equal(stdWithFallback.lastActivityMs, fallbackTs);
+      assert.equal(stdWithFallback.recentSeries[0]?.timestampMs, fallbackTs);
+
+      // 5. standard-tier native adapter (claude) populates lastActivityMs
+      const claudeTs = Date.parse("2026-12-26T04:42:05.000Z");
+      const claudeDir = join(dir, "claude-projects", "proj-a");
+      mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        join(claudeDir, "claude-ts-1.jsonl"),
+        [
+          JSON.stringify({
+            type: "user",
+            timestamp: "2026-12-26T04:42:00.000Z",
+            message: { role: "user", content: "hi" },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            timestamp: new Date(claudeTs).toISOString(),
+            message: {
+              id: "msg_ts_1",
+              model: "claude-sonnet-4-5",
+              stop_reason: "end_turn",
+              usage: { input_tokens: 400, cache_creation_input_tokens: 0, cache_read_input_tokens: 1200, output_tokens: 80 },
+              content: [{ type: "text", text: "ok" }],
+            },
+          }),
+        ].join("\n") + "\n",
+      );
+      const claudeSnap = readClaudeSessionTelemetry({
+        agentId: "claude-ts-agent",
+        sessionId: "claude-ts-1",
+        nativeHandle: null,
+        model: "claude-sonnet-4-5",
+        pricingMode: "promo",
+        searchDirs: [join(dir, "claude-projects")],
+      });
+      assert.ok(claudeSnap);
+      assert.equal(claudeSnap.telemetryTier, "standard");
+      assert.equal(claudeSnap.lastActivityMs, claudeTs);
+      assert.equal(resolveSessionLastActivityMs(claudeSnap), claudeTs);
+
+      // 6. SessionTelemetrySnapshotSchema defaults missing lastActivityMs to null and preserves numeric value
+      const legacyPayload = { ...makeSessionSnapshot("legacy-1", "conv-1", 1234) } as Record<string, unknown>;
+      delete legacyPayload.lastActivityMs;
+      assert.equal(SessionTelemetrySnapshotSchema.parse(legacyPayload).lastActivityMs, null);
+      assert.equal(SessionTelemetrySnapshotSchema.parse(lcSnap).lastActivityMs, tNullTurnAssistant);
+    } finally {
+      clearTurnTracker();
+      clearClaudeCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not double-count cachedInputTokens when cumulative inputTokens exceeds per-turn contextWindowUsedTokens", () => {
+    const dir = mkdtempSync(join(tmpdir(), "paseo-cumulative-usage-"));
+    const { sqlite } = createTestSqlite();
+    clearTurnTracker();
+    try {
+      // Cumulative inclusive usage (e.g. LumenCortex multi-step turn: 1,273,754 input incl. 1,133,568 cached; latest turn context = 63,907)
+      const cumulativeSnap = readPaseoFallbackTelemetry({
+        agentId: "lc-cumulative",
+        provider: "lumencortex",
+        model: "local/deepseek-v4.1-flash",
+        lastUsage: {
+          inputTokens: 1_273_754,
+          cachedInputTokens: 1_133_568,
+          outputTokens: 57_540,
+          contextWindowMaxTokens: 320_000,
+          contextWindowUsedTokens: 63_907,
+        },
+        pricingMode: "promo",
+        dbPath: join(dir, "missing.db"),
+        sqlite,
+      });
+      assert.ok(cumulativeSnap);
+      assert.equal(cumulativeSnap.inputTokens, 140_186);
+      assert.equal(cumulativeSnap.cacheReadTokens, 1_133_568);
+      assert.equal(cumulativeSnap.outputTokens, 57_540);
+      assert.equal(cumulativeSnap.totalTokens, 1_331_294);
+      assert.equal(cumulativeSnap.cacheHitPct, 89);
+
+      // Anthropic-style split usage where contextWindowUsedTokens equals inputTokens + cachedInputTokens
+      const splitSnap = readPaseoFallbackTelemetry({
+        agentId: "anthropic-split",
+        provider: "claude",
+        model: "claude-sonnet-4-5",
+        lastUsage: {
+          inputTokens: 5_000,
+          cachedInputTokens: 2_000,
+          outputTokens: 300,
+          contextWindowMaxTokens: 200_000,
+          contextWindowUsedTokens: 7_000,
+        },
+        pricingMode: "promo",
+        dbPath: join(dir, "missing.db"),
+        sqlite,
+      });
+      assert.ok(splitSnap);
+      assert.equal(splitSnap.inputTokens, 5_000);
+      assert.equal(splitSnap.cacheReadTokens, 2_000);
+      assert.equal(splitSnap.totalTokens, 7_300);
+    } finally {
+      clearTurnTracker();
       rmSync(dir, { recursive: true, force: true });
     }
   });

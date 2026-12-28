@@ -1119,3 +1119,22 @@ export function buildProjectSummaries(
     })
     .sort((a, b) => b.totalTokens - a.totalTokens || b.requests - a.requests);
 }
+
+export function resolveSessionLastActivityMs(snap: {
+  lastActivityMs?: number | null;
+  recentSeries?: ReadonlyArray<{ timestampMs?: number | null }>;
+}): number | null {
+  let best: number | null =
+    typeof snap.lastActivityMs === "number" && Number.isFinite(snap.lastActivityMs) && snap.lastActivityMs > 0
+      ? snap.lastActivityMs
+      : null;
+  if (snap.recentSeries) {
+    for (let i = snap.recentSeries.length - 1; i >= 0; i -= 1) {
+      const ts = snap.recentSeries[i]?.timestampMs;
+      if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+        if (best == null || ts > best) best = ts;
+      }
+    }
+  }
+  return best;
+}

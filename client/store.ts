@@ -25,6 +25,13 @@ interface ComposerLike {
   readonly agent?: ComposerAgentLike | null;
 }
 
+export interface TrackedAgentMeta {
+  readonly provider?: string | null;
+  readonly status?: string | null;
+}
+
+export type TrackedAgentInput = string | ({ readonly id: string } & TrackedAgentMeta);
+
 function isComposerLike(value: unknown): value is ComposerLike {
   return Boolean(value && typeof value === "object");
 }
@@ -92,6 +99,7 @@ function uniqueMatch(
 export class TelemetryStore {
   private readonly sessions = new Map<string, SessionTelemetrySnapshot | null>();
   private readonly knownAgents = new Set<string>();
+  private readonly agentMeta = new Map<string, { provider: string; closed: boolean }>();
   private readonly visibleAgents = new Map<string, number>();
   private readonly workspaceActiveAgents = new Map<string, string | null>();
   private lastFocusedAgentId: string | null = null;
@@ -100,6 +108,35 @@ export class TelemetryStore {
   private version = 0;
   private emitting = false;
   private emitQueued = false;
+
+  private applyAgentMeta(agentId: string, meta?: TrackedAgentMeta): boolean {
+    if (!meta) return false;
+    const prev = this.agentMeta.get(agentId);
+    const nextProvider =
+      typeof meta.provider === "string" && meta.provider.trim().length > 0
+        ? meta.provider.trim()
+        : (prev?.provider ?? "");
+    const nextClosed =
+      typeof meta.status === "string" && meta.status.trim().length > 0
+        ? meta.status.trim().toLowerCase() === "closed"
+        : (prev?.closed ?? false);
+    if (prev && prev.provider === nextProvider && prev.closed === nextClosed) {
+      return false;
+    }
+    this.agentMeta.set(agentId, { provider: nextProvider, closed: nextClosed });
+    return true;
+  }
+
+  private knownProviderOf(agentId: string): string | null {
+    const metaProvider = this.agentMeta.get(agentId)?.provider;
+    if (metaProvider) return metaProvider;
+    const sessionProvider = this.sessions.get(agentId)?.provider;
+    return sessionProvider || null;
+  }
+
+  private isClosedAgent(agentId: string): boolean {
+    return this.agentMeta.get(agentId)?.closed === true;
+  }
 
   getSession(agentId: string): SessionTelemetrySnapshot | null | undefined {
     return this.sessions.get(agentId);
@@ -122,17 +159,26 @@ export class TelemetryStore {
     this.emit();
   }
 
-  trackAgent(agentId: string): void {
-    if (this.knownAgents.has(agentId)) return;
-    this.knownAgents.add(agentId);
-    this.emit();
+  trackAgent(agentId: string, meta?: TrackedAgentMeta): void {
+    let changed = false;
+    if (!this.knownAgents.has(agentId)) {
+      this.knownAgents.add(agentId);
+      changed = true;
+    }
+    if (this.applyAgentMeta(agentId, meta)) changed = true;
+    if (changed) this.emit();
   }
 
-  trackAgentsBatch(agentIds: readonly string[]): void {
+  trackAgentsBatch(entries: readonly TrackedAgentInput[]): void {
     let changed = false;
-    for (const agentId of agentIds) {
+    for (const entry of entries) {
+      const agentId = typeof entry === "string" ? entry : entry.id;
+      if (!agentId) continue;
       if (!this.knownAgents.has(agentId)) {
         this.knownAgents.add(agentId);
+        changed = true;
+      }
+      if (typeof entry !== "string" && this.applyAgentMeta(agentId, entry)) {
         changed = true;
       }
     }
@@ -200,11 +246,12 @@ export class TelemetryStore {
     }
 
     const composerProvider = composerLike?.agent?.provider ?? null;
-    const visibleAgy = [...this.visibleAgents.keys()].filter((id) => this.knownAgents.has(id));
+    const visibleKnown = [...this.visibleAgents.keys()].filter((id) => this.knownAgents.has(id));
+    const visibleSet = new Set(visibleKnown);
 
     if (getComposers) {
       const candidates = [
-        ...visibleAgy,
+        ...visibleKnown,
         ...[...this.knownAgents].filter((id) => !this.visibleAgents.has(id)),
       ];
       const liveEntries: Array<{ id: string; item: ComposerLike }> = [];
@@ -229,7 +276,7 @@ export class TelemetryStore {
           ? liveEntries.filter((entry) =>
               providersCompatible(
                 composerProvider,
-                entry.item.agent?.provider ?? this.sessions.get(entry.id)?.provider,
+                entry.item.agent?.provider ?? this.knownProviderOf(entry.id),
               ),
             )
           : liveEntries;
@@ -241,64 +288,112 @@ export class TelemetryStore {
         const targetOptions = stableSerialize(composerLike.agent.options ?? null);
         const targetMeta = stableSerialize(composerLike.agent.metadata ?? null);
 
-        const tierA = uniqueMatch(
-          providerEntries,
-          (item) =>
-            Boolean(item.agent) &&
-            (item.agent?.provider ?? null) === (composerProvider ?? null) &&
-            (item.agent?.model ?? null) === targetModel &&
-            (item.agent?.mode ?? null) === targetMode &&
-            (item.agent?.thinking ?? null) === targetThinking &&
-            (targetPrompt === null || (typeof item.prompt === "string" ? item.prompt : null) === targetPrompt) &&
-            stableSerialize(item.agent?.options ?? null) === targetOptions &&
-            stableSerialize(item.agent?.metadata ?? null) === targetMeta,
-        );
-        if (tierA) return tierA;
+        const matchFingerprint = (entries: readonly { id: string; item: ComposerLike }[]): string | null => {
+          if (!entries.length) return null;
+          const tierA = uniqueMatch(
+            entries,
+            (item) =>
+              Boolean(item.agent) &&
+              (item.agent?.provider ?? null) === (composerProvider ?? null) &&
+              (item.agent?.model ?? null) === targetModel &&
+              (item.agent?.mode ?? null) === targetMode &&
+              (item.agent?.thinking ?? null) === targetThinking &&
+              (targetPrompt === null || (typeof item.prompt === "string" ? item.prompt : null) === targetPrompt) &&
+              stableSerialize(item.agent?.options ?? null) === targetOptions &&
+              stableSerialize(item.agent?.metadata ?? null) === targetMeta,
+          );
+          if (tierA) return tierA;
 
-        const tierB = uniqueMatch(
-          providerEntries,
-          (item) =>
-            Boolean(item.agent) &&
-            (item.agent?.provider ?? null) === (composerProvider ?? null) &&
-            (item.agent?.model ?? null) === targetModel &&
-            (item.agent?.mode ?? null) === targetMode &&
-            (item.agent?.thinking ?? null) === targetThinking &&
-            stableSerialize(item.agent?.options ?? null) === targetOptions &&
-            stableSerialize(item.agent?.metadata ?? null) === targetMeta,
-        );
-        if (tierB) return tierB;
+          const tierB = uniqueMatch(
+            entries,
+            (item) =>
+              Boolean(item.agent) &&
+              (item.agent?.provider ?? null) === (composerProvider ?? null) &&
+              (item.agent?.model ?? null) === targetModel &&
+              (item.agent?.mode ?? null) === targetMode &&
+              (item.agent?.thinking ?? null) === targetThinking &&
+              stableSerialize(item.agent?.options ?? null) === targetOptions &&
+              stableSerialize(item.agent?.metadata ?? null) === targetMeta,
+          );
+          if (tierB) return tierB;
 
-        const tierC = uniqueMatch(
-          providerEntries,
-          (item) =>
-            Boolean(item.agent) &&
-            (item.agent?.provider ?? null) === (composerProvider ?? null) &&
-            stableSerialize(item.agent?.options ?? null) === targetOptions &&
-            stableSerialize(item.agent?.metadata ?? null) === targetMeta,
-        );
-        if (tierC) return tierC;
+          const tierC = uniqueMatch(
+            entries,
+            (item) =>
+              Boolean(item.agent) &&
+              (item.agent?.provider ?? null) === (composerProvider ?? null) &&
+              stableSerialize(item.agent?.options ?? null) === targetOptions &&
+              stableSerialize(item.agent?.metadata ?? null) === targetMeta,
+          );
+          return tierC;
+        };
 
-        if (lockedAgentId && this.knownAgents.has(lockedAgentId)) {
-          const lockedLive = liveEntries.filter((entry) => entry.id === lockedAgentId);
-          const lockedSession = this.sessions.get(lockedAgentId);
-          const liveProviderOk =
-            lockedLive.length === 0 ||
-            lockedLive.some((entry) => providersCompatible(composerProvider, entry.item.agent?.provider));
-          const sessionProviderOk = providersCompatible(composerProvider, lockedSession?.provider);
-          if (liveProviderOk && sessionProviderOk) {
-            return lockedAgentId;
-          }
-        }
-
-        if (composerProvider) {
-          const tierD = uniqueMatch(
-            providerEntries,
+        const matchProviderOnly = (entries: readonly { id: string; item: ComposerLike }[]): string | null => {
+          if (!composerProvider || !entries.length) return null;
+          return uniqueMatch(
+            entries,
             (item) =>
               Boolean(item.agent?.provider) &&
               providersCompatible(composerProvider, item.agent?.provider),
           );
-          if (tierD) return tierD;
+        };
+
+        const isLockedValid = (id: string | null | undefined): id is string => {
+          if (!id || !this.knownAgents.has(id)) return false;
+          const lockedLive = liveEntries.filter((entry) => entry.id === id);
+          const liveProviderOk =
+            lockedLive.length === 0 ||
+            lockedLive.some((entry) => providersCompatible(composerProvider, entry.item.agent?.provider));
+          const knownProviderOk = providersCompatible(composerProvider, this.knownProviderOf(id));
+          return liveProviderOk && knownProviderOk;
+        };
+
+        if (visibleKnown.length > 0) {
+          const visibleProviderEntries = providerEntries.filter((entry) => visibleSet.has(entry.id));
+          const visibleActiveEntries = visibleProviderEntries.filter((entry) => !this.isClosedAgent(entry.id));
+
+          const visibleFp = matchFingerprint(visibleProviderEntries) ?? matchFingerprint(visibleActiveEntries);
+          if (visibleFp) return visibleFp;
+
+          if (isLockedValid(lockedAgentId) && visibleSet.has(lockedAgentId)) {
+            return lockedAgentId;
+          }
+
+          const visibleTierD =
+            matchProviderOnly(visibleProviderEntries) ?? matchProviderOnly(visibleActiveEntries);
+          if (visibleTierD) return visibleTierD;
+
+          const compatibleVisible = composerProvider
+            ? visibleKnown.filter((id) => {
+                const knownProvider = this.knownProviderOf(id);
+                return knownProvider !== null && providersCompatible(composerProvider, knownProvider);
+              })
+            : visibleKnown;
+          if (compatibleVisible.length === 1) {
+            return compatibleVisible[0];
+          }
+          if (compatibleVisible.length > 1) {
+            const activeCompatibleVisible = compatibleVisible.filter((id) => !this.isClosedAgent(id));
+            if (activeCompatibleVisible.length === 1) {
+              return activeCompatibleVisible[0];
+            }
+            return null;
+          }
         }
+
+        const activeProviderEntries = providerEntries.filter((entry) => !this.isClosedAgent(entry.id));
+        const activeFp = matchFingerprint(activeProviderEntries);
+        if (activeFp) return activeFp;
+
+        const allFp = matchFingerprint(providerEntries);
+        if (allFp) return allFp;
+
+        if (isLockedValid(lockedAgentId)) {
+          return lockedAgentId;
+        }
+
+        const tierD = matchProviderOnly(activeProviderEntries) ?? matchProviderOnly(providerEntries);
+        if (tierD) return tierD;
       } else if (lockedAgentId && this.knownAgents.has(lockedAgentId)) {
         return lockedAgentId;
       }
@@ -307,16 +402,15 @@ export class TelemetryStore {
     }
 
     if (lockedAgentId && this.knownAgents.has(lockedAgentId)) {
-      const lockedSession = this.sessions.get(lockedAgentId);
-      if (providersCompatible(composerProvider, lockedSession?.provider)) {
+      if (providersCompatible(composerProvider, this.knownProviderOf(lockedAgentId))) {
         return lockedAgentId;
       }
     }
 
-    if (visibleAgy.length > 0) {
+    if (visibleKnown.length > 0) {
       const compatibleVisible = composerProvider
-        ? visibleAgy.filter((id) => providersCompatible(composerProvider, this.sessions.get(id)?.provider))
-        : visibleAgy;
+        ? visibleKnown.filter((id) => providersCompatible(composerProvider, this.knownProviderOf(id)))
+        : visibleKnown;
       if (this.lastFocusedAgentId && compatibleVisible.includes(this.lastFocusedAgentId)) {
         return this.lastFocusedAgentId;
       }
@@ -398,8 +492,9 @@ export class TelemetryStore {
     const hadFocused = this.lastFocusedAgentId === agentId;
     if (hadFocused) this.lastFocusedAgentId = null;
     const hadKnown = this.knownAgents.delete(agentId);
+    const hadMeta = this.agentMeta.delete(agentId);
     const hadSession = this.sessions.delete(agentId);
-    if (hadSession || hadKnown || hadFocused) this.emit();
+    if (hadSession || hadKnown || hadMeta || hadFocused) this.emit();
   }
 
   deleteSessionsBatch(agentIds: readonly string[]): void {
@@ -408,8 +503,9 @@ export class TelemetryStore {
       const hadFocused = this.lastFocusedAgentId === agentId;
       if (hadFocused) this.lastFocusedAgentId = null;
       const hadKnown = this.knownAgents.delete(agentId);
+      const hadMeta = this.agentMeta.delete(agentId);
       const hadSession = this.sessions.delete(agentId);
-      if (hadSession || hadKnown || hadFocused) changed = true;
+      if (hadSession || hadKnown || hadMeta || hadFocused) changed = true;
     }
     if (changed) this.emit();
   }
@@ -424,11 +520,13 @@ export class TelemetryStore {
     const had =
       this.sessions.size > 0 ||
       this.knownAgents.size > 0 ||
+      this.agentMeta.size > 0 ||
       this.visibleAgents.size > 0 ||
       this.workspaceActiveAgents.size > 0 ||
       this.lastFocusedAgentId !== null;
     this.sessions.clear();
     this.knownAgents.clear();
+    this.agentMeta.clear();
     this.visibleAgents.clear();
     this.workspaceActiveAgents.clear();
     this.lastFocusedAgentId = null;

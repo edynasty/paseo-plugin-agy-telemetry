@@ -22,6 +22,7 @@ import {
   resolveNonAgySessionTelemetry,
   type PaseoLastUsage,
 } from "./adapters";
+import { parseIsoOrEpochMs } from "./adapters/builder";
 import { applyPricingMode, readChildConversationIds, readConversationDb } from "./database";
 import { isValidConversationId, locateConversationDb } from "./paths";
 import { readTranscriptMetrics } from "./transcript";
@@ -261,6 +262,20 @@ export function buildSessionTelemetrySnapshot(
   const byResponseModel = summarizeResponseModelsFlat(decodeEvents);
   const subagents = summarizeSubagents(loc.appDataDir, conversationId, pricingMode);
 
+  let lastActivityMs: number | null = null;
+  for (const ev of decodeEvents) {
+    if (typeof ev.timestampMs === "number" && Number.isFinite(ev.timestampMs) && ev.timestampMs > 0) {
+      if (lastActivityMs == null || ev.timestampMs > lastActivityMs) lastActivityMs = ev.timestampMs;
+    }
+  }
+  if (lastActivityMs == null) {
+    for (const ev of events) {
+      if (typeof ev.timestampMs === "number" && Number.isFinite(ev.timestampMs) && ev.timestampMs > 0) {
+        if (lastActivityMs == null || ev.timestampMs > lastActivityMs) lastActivityMs = ev.timestampMs;
+      }
+    }
+  }
+
   const fallbackTurnCount = Math.max(distinctResponseModels.length > 0 || events.length > 0 ? 1 : 0);
 
   return {
@@ -311,6 +326,7 @@ export function buildSessionTelemetrySnapshot(
     byResponseModel,
     context: db.context,
     subagents,
+    lastActivityMs,
     updatedAtMs: Date.now(),
   };
 }
@@ -353,6 +369,7 @@ export async function resolveSessionTelemetryBatch(
           (typeof persistenceMeta?.thinkingOptionId === "string" ? persistenceMeta.thinkingOptionId : null);
         const lastUsage = (snapshot.lastUsage ?? null) as PaseoLastUsage | null;
         const convId = conversationIdFromPersistence(snapshot.persistence);
+        const fallbackUpdatedAtMs = parseIsoOrEpochMs((snapshot as unknown as { updatedAt?: unknown }).updatedAt);
 
         if (isAntigravityProvider(provider) || (!provider && convId && UUID_RE.test(convId))) {
           const agy = convId ? buildSessionTelemetrySnapshot(agentId, convId, pricingMode, snapshotEffort) : null;
@@ -365,6 +382,7 @@ export async function resolveSessionTelemetryBatch(
             lastUsage,
             pricingMode,
             supportsDashboard: true,
+            fallbackUpdatedAtMs,
           });
           return [agentId, fallback] as const;
         }
@@ -377,6 +395,7 @@ export async function resolveSessionTelemetryBatch(
           effort: snapshotEffort,
           lastUsage,
           pricingMode,
+          fallbackUpdatedAtMs,
         });
         return [agentId, telemetry] as const;
       } catch {

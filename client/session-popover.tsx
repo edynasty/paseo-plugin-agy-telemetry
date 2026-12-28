@@ -8,6 +8,7 @@ import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
 import { ACCOUNTS_SCREEN_CONVERSATION_PARAM, AGENT_ID_METADATA_KEY } from "../shared/console/contracts";
+import { resolveSessionLastActivityMs } from "../shared/analytics-math";
 import type { ContextBreakdown, SessionTelemetrySnapshot } from "../shared/contracts";
 import {
   formatCount,
@@ -230,15 +231,9 @@ function SessionStatsBody({
     snap.avgTtftMs != null ||
     isFull;
 
-  const lastPointTimestampMs = (() => {
-    for (let i = series.length - 1; i >= 0; i -= 1) {
-      const ts = series[i]?.timestampMs;
-      if (typeof ts === "number" && ts > 0) return ts;
-    }
-    return null;
-  })();
+  const lastActivityTimestampMs = resolveSessionLastActivityMs(snap);
   const cacheStatus =
-    isFull && lastPointTimestampMs !== null ? classifyCacheStatus(lastPointTimestampMs, now) : null;
+    lastActivityTimestampMs !== null ? classifyCacheStatus(lastActivityTimestampMs, now) : null;
   const cacheStatusColor =
     cacheStatus?.tone === "success"
       ? colors.statusSuccess
@@ -937,14 +932,22 @@ export function createSessionStatsPopover(
   };
 }
 
+function readComposerMetadataAgentId(metadata: Readonly<Record<string, unknown>> | null | undefined): string | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  for (const key of [AGENT_ID_METADATA_KEY, "paseo.agentId"] as const) {
+    const raw = metadata[key];
+    if (typeof raw === "string" && raw.length > 0) return raw;
+  }
+  return null;
+}
+
 export function resolveComposerSessionSnapshot(
   client: PluginClientContext,
   composer: ReturnType<typeof useComposer>,
   lockedAgentId?: string | null,
 ): SessionTelemetrySnapshot | null {
   if (composer.context !== "agent") return null;
-  const rawMetaId = composer.agent.metadata[AGENT_ID_METADATA_KEY];
-  const metaAgentId = typeof rawMetaId === "string" && rawMetaId.length > 0 ? rawMetaId : null;
+  const metaAgentId = readComposerMetadataAgentId(composer.agent.metadata);
   if (metaAgentId) {
     return telemetryStore.getSession(metaAgentId) ?? null;
   }
@@ -978,11 +981,11 @@ export function useResolvedComposerAgentId(
     lockedProviderRef.current = null;
   }
 
-  const rawMetaId = composer.agent.metadata[AGENT_ID_METADATA_KEY];
-  if (typeof rawMetaId === "string" && rawMetaId.length > 0) {
-    lockedAgentIdRef.current = rawMetaId;
+  const metaAgentId = readComposerMetadataAgentId(composer.agent.metadata);
+  if (metaAgentId) {
+    lockedAgentIdRef.current = metaAgentId;
     lockedProviderRef.current = provider;
-    return rawMetaId;
+    return metaAgentId;
   }
 
   if (!client) {

@@ -7,6 +7,7 @@ import {
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
+import { resolveSessionLastActivityMs } from "../shared/analytics-math";
 import type { ContextBreakdown, SessionTelemetrySnapshot } from "../shared/contracts";
 import {
   formatCount,
@@ -225,15 +226,9 @@ function SessionStatsBody({
     snap.avgTtftMs != null ||
     isFull;
 
-  const lastPointTimestampMs = (() => {
-    for (let i = series.length - 1; i >= 0; i -= 1) {
-      const ts = series[i]?.timestampMs;
-      if (typeof ts === "number" && ts > 0) return ts;
-    }
-    return null;
-  })();
+  const lastActivityTimestampMs = resolveSessionLastActivityMs(snap);
   const cacheStatus =
-    isFull && lastPointTimestampMs !== null ? classifyCacheStatus(lastPointTimestampMs, now) : null;
+    lastActivityTimestampMs !== null ? classifyCacheStatus(lastActivityTimestampMs, now) : null;
   const cacheStatusColor =
     cacheStatus?.tone === "success"
       ? colors.statusSuccess

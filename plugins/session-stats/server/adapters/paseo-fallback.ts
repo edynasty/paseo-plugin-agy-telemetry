@@ -29,6 +29,7 @@ interface TurnTimerEntry {
   completedModelMs: number;
   completedTurns: number;
   failedTurns: number;
+  lastTurnEndMs: number | null;
 }
 
 interface PaseoTimelineStats {
@@ -40,6 +41,7 @@ interface PaseoTimelineStats {
   toolTimeMs: number | null;
   timelineModelMs: number | null;
   lastTimestampMs: number | null;
+  lastModelTimestampMs: number | null;
 }
 
 const MAX_TURN_ENTRIES = 512;
@@ -53,6 +55,7 @@ export function recordTurnStart(agentId: string, nowMs = Date.now()): void {
     completedModelMs: 0,
     completedTurns: 0,
     failedTurns: 0,
+    lastTurnEndMs: null,
   };
   existing.activeStartMs = nowMs;
   turnTimers.delete(agentId);
@@ -66,7 +69,22 @@ export function recordTurnStart(agentId: string, nowMs = Date.now()): void {
 export function recordTurnEnd(agentId: string, nowMs = Date.now(), failed = false): void {
   if (!agentId) return;
   const existing = turnTimers.get(agentId);
-  if (!existing) return;
+  if (!existing) {
+    if (!failed && Number.isFinite(nowMs) && nowMs > 0) {
+      turnTimers.set(agentId, {
+        activeStartMs: null,
+        completedModelMs: 0,
+        completedTurns: 1,
+        failedTurns: 0,
+        lastTurnEndMs: nowMs,
+      });
+      if (turnTimers.size > MAX_TURN_ENTRIES) {
+        const oldest = turnTimers.keys().next().value;
+        if (oldest !== undefined) turnTimers.delete(oldest);
+      }
+    }
+    return;
+  }
   if (existing.activeStartMs != null && nowMs > existing.activeStartMs) {
     const delta = Math.min(3_600_000, nowMs - existing.activeStartMs);
     existing.completedModelMs += delta;
@@ -74,6 +92,7 @@ export function recordTurnEnd(agentId: string, nowMs = Date.now(), failed = fals
   existing.activeStartMs = null;
   existing.completedTurns += 1;
   if (failed) existing.failedTurns += 1;
+  else if (Number.isFinite(nowMs) && nowMs > 0) existing.lastTurnEndMs = nowMs;
 }
 
 export function clearTurnTracker(): void {
@@ -119,6 +138,7 @@ function readTimelineStats(
     let toolTimeSum = 0;
     let hasToolTime = false;
     let lastTimestampMs: number | null = null;
+    let lastModelTimestampMs: number | null = null;
     const turnBounds = new Map<string, { min: number; max: number }>();
 
     for (const r of rows) {
@@ -128,12 +148,24 @@ function readTimelineStats(
       else if (r.item_type === "error") errorCount += 1;
       else if (r.item_type === "compaction") compactionCount += 1;
 
-      if (r.row && (r.item_type === "tool_call" || r.turn_id)) {
+      const isModelRow =
+        r.item_type === "assistant_message" ||
+        r.item_type === "reasoning" ||
+        r.item_type === "thinking" ||
+        r.item_type === "tool_call" ||
+        r.item_type === "todo" ||
+        r.item_type === "compaction";
+
+      if (r.row && (isModelRow || r.turn_id)) {
         try {
           const parsedRow = JSON.parse(r.row) as Record<string, unknown>;
           const ts = parseIsoOrEpochMs(parsedRow.timestamp);
           if (ts != null) {
-            lastTimestampMs = ts;
+            lastTimestampMs = lastTimestampMs == null || ts > lastTimestampMs ? ts : lastTimestampMs;
+            if (isModelRow) {
+              lastModelTimestampMs =
+                lastModelTimestampMs == null || ts > lastModelTimestampMs ? ts : lastModelTimestampMs;
+            }
             if (r.turn_id) {
               const b = turnBounds.get(r.turn_id);
               if (!b) turnBounds.set(r.turn_id, { min: ts, max: ts });
@@ -183,6 +215,7 @@ function readTimelineStats(
       toolTimeMs: hasToolTime ? Math.round(toolTimeSum) : null,
       timelineModelMs: timelineModelMs > 0 ? Math.round(timelineModelMs) : null,
       lastTimestampMs,
+      lastModelTimestampMs,
     };
     timelineCache.set(stampKey, stats);
     return stats;
@@ -197,6 +230,7 @@ export function readPaseoFallbackTelemetry(input: {
   lastUsage: PaseoLastUsage | null;
   pricingMode: PricingMode;
   supportsDashboard?: boolean;
+  fallbackUpdatedAtMs?: number | null;
   dbPath?: string;
   sqlite?: SqliteModule | null;
 }): SessionTelemetrySnapshot | null {
@@ -227,18 +261,34 @@ export function readPaseoFallbackTelemetry(input: {
   const modelTimeMs =
     liveModelMs > 0 ? liveModelMs : stats?.timelineModelMs ?? null;
 
+  const primaryActivityCandidates = [
+    stats?.lastModelTimestampMs ?? null,
+    timer?.lastTurnEndMs ?? null,
+  ].filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
+  const resolvedLastActivityMs =
+    primaryActivityCandidates.length > 0
+      ? Math.max(...primaryActivityCandidates)
+      : hasUsage
+        ? (stats?.lastTimestampMs ?? toPositiveNumber(input.fallbackUpdatedAtMs) ?? null)
+        : null;
+
   const generations: NormalizedGeneration[] = [];
   if (hasUsage) {
-    // When contextWindowUsedTokens closely matches rawIn, treat rawIn as total input (including cachedInputTokens)
+    // When rawIn >= cacheRead, providers typically include cachedInputTokens inside inputTokens
+    // (both single-turn and cumulative multi-step ACP/OpenAI/DeepSeek usage). Only treat them as
+    // disjoint (Anthropic-style split) when contextWindowUsedTokens closely matches rawIn + cacheRead.
     const usedCtx = toPositiveNumber(u?.contextWindowUsedTokens);
-    const inputIncludesCached =
-      cacheRead > 0 && rawIn >= cacheRead && (usedCtx == null || Math.abs(usedCtx - rawIn) <= cacheRead * 0.25);
+    const splitMatchesCtx =
+      usedCtx != null &&
+      Math.abs(usedCtx - (rawIn + cacheRead)) < Math.abs(usedCtx - rawIn) &&
+      usedCtx >= rawIn + cacheRead * 0.75;
+    const inputIncludesCached = cacheRead > 0 && rawIn >= cacheRead && !splitMatchesCtx;
     const nonCachedIn = inputIncludesCached ? Math.max(0, rawIn - cacheRead) : rawIn;
 
     const contextUsed = usedCtx ?? (nonCachedIn + cacheRead > 0 ? nonCachedIn + cacheRead : null);
     generations.push({
       id: "paseo-last-usage",
-      timestampMs: stats?.lastTimestampMs ?? Date.now(),
+      timestampMs: resolvedLastActivityMs,
       requestedModel: modelName,
       responseModel: modelName,
       inputTokens: nonCachedIn,
@@ -272,6 +322,7 @@ export function readPaseoFallbackTelemetry(input: {
     toolCount: stats?.toolCount ?? 0,
     toolTimeMs: stats?.toolTimeMs ?? null,
     modelTimeMsOverride: modelTimeMs,
+    lastActivityMsOverride: resolvedLastActivityMs,
     compactionCount: stats?.compactionCount ?? 0,
     contextUsedTokens: contextUsed,
     contextMaxTokens: contextMax,

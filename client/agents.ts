@@ -1,6 +1,12 @@
 import { settingsRpc } from "@getpaseo/plugin";
-import type { PluginButton, PluginButtonRegistration, PluginClientContext, PluginText } from "@getpaseo/plugin/client";
-import type { ComponentType } from "react";
+import type {
+  PluginButton,
+  PluginButtonRegistration,
+  PluginClientContext,
+  PluginComposerPillItemProps,
+  PluginText,
+} from "@getpaseo/plugin/client";
+import { useEffect, type ComponentType } from "react";
 import {
   sessionTelemetryBatchRpc,
   telemetrySettings,
@@ -8,7 +14,18 @@ import {
   type SessionTelemetrySnapshot,
 } from "../shared/contracts";
 import { formatSpeedTriggerLabel, formatSpeedTriggerTitle } from "../shared/format";
-import { telemetryStore } from "./store";
+import { telemetryStore, type TrackedAgentInput } from "./store";
+
+function VisibleAgentTracker({ agentId }: PluginComposerPillItemProps) {
+  useEffect(() => {
+    if (!agentId) return;
+    telemetryStore.mountVisibleAgent(agentId);
+    return () => {
+      telemetryStore.unmountVisibleAgent(agentId);
+    };
+  }, [agentId]);
+  return null;
+}
 
 interface AgentRow {
   id: string;
@@ -67,6 +84,15 @@ export function observeAgents(
     composerPillReady = true;
     for (const agent of agents.values()) renderPillsForAgent(agent);
   }, COMPOSER_PILL_SETTLE_MS);
+  const removeVisibilityTracker =
+    typeof client.addComposerPillItem === "function"
+      ? client.addComposerPillItem({
+          id: "agy-telemetry-visibility-tracker",
+          title: "会话统计",
+          Component: VisibleAgentTracker,
+        })
+      : null;
+
   let activeUnsubscribe: (() => void) | null = null;
   let activeRelease: (() => Promise<void>) | null = null;
 
@@ -366,7 +392,7 @@ export function observeAgents(
       return;
     }
     const { needsPoll } = upsertAgentLocal(row);
-    telemetryStore.trackAgent(row.id);
+    telemetryStore.trackAgent(row.id, { provider: row.provider, status: row.status });
     const member = agents.get(row.id);
     if (member) renderPillsForAgent(member);
     if (isHeaderModeEnabled()) syncWorkspaceLayoutWatchers();
@@ -477,14 +503,17 @@ export function observeAgents(
           try {
             reconnectAttempts = 0;
             const seen = new Set<string>();
-            const addedIds: string[] = [];
+            const trackedEntries: TrackedAgentInput[] = [];
             const removedIds: string[] = [];
             for (const entry of entries) {
               const row = entry.agent as AgentRow;
               seen.add(row.id);
               const outcome = upsertAgentLocal(row);
-              if (outcome.added) addedIds.push(row.id);
-              if (outcome.removed) removedIds.push(row.id);
+              if (outcome.removed) {
+                removedIds.push(row.id);
+              } else {
+                trackedEntries.push({ id: row.id, provider: row.provider, status: row.status });
+              }
             }
             for (const id of [...agents.keys()]) {
               if (!seen.has(id)) {
@@ -492,7 +521,7 @@ export function observeAgents(
                 removedIds.push(id);
               }
             }
-            telemetryStore.trackAgentsBatch(addedIds);
+            telemetryStore.trackAgentsBatch(trackedEntries);
             telemetryStore.deleteSessionsBatch(removedIds);
             for (const agent of agents.values()) renderPillsForAgent(agent);
             syncWorkspaceLayoutWatchers();
@@ -533,6 +562,11 @@ export function observeAgents(
     clearTimeout(composerPillSettleTimer);
     clearTimeout(reconnectTimer);
     removeStoreListener();
+    try {
+      removeVisibilityTracker?.();
+    } catch {
+      /* ignore host teardown races */
+    }
     detachSubscription();
     for (const pill of speedPills.values()) pill.remove();
     for (const pill of contextPills.values()) pill.remove();

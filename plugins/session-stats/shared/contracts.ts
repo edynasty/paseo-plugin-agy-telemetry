@@ -86,6 +86,7 @@ export function formatProviderDisplayName(provider: string | null | undefined): 
   if (norm === "claude" || norm === "claude-code") return "Claude";
   if (norm === "copilot") return "Copilot";
   if (norm === "muse") return "Muse";
+  if (norm === "lumencortex") return "LumenCortex";
   return raw.charAt(0).toUpperCase() + raw.slice(1);
 }
 
@@ -281,6 +282,7 @@ export const SessionTelemetrySnapshotSchema = z.object({
   byResponseModel: z.array(ResponseModelSummarySchema),
   context: ContextBreakdownSchema.nullable(),
   subagents: SessionSubagentSummarySchema.nullable(),
+  lastActivityMs: z.number().nullable().default(null),
   updatedAtMs: z.number(),
 });
 export type SessionTelemetrySnapshot = z.infer<typeof SessionTelemetrySnapshotSchema>;

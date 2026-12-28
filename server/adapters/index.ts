@@ -89,6 +89,7 @@ export function resolveNonAgySessionTelemetry(input: {
   effort?: string | null;
   lastUsage: PaseoLastUsage | null;
   pricingMode: PricingMode;
+  fallbackUpdatedAtMs?: number | null;
 }): SessionTelemetrySnapshot | null {
   const norm = input.provider.trim().toLowerCase();
   const ids = extractPersistenceIds(input.persistence);
@@ -151,6 +152,7 @@ export function resolveNonAgySessionTelemetry(input: {
     effort: input.effort,
     lastUsage: input.lastUsage,
     pricingMode: input.pricingMode,
+    fallbackUpdatedAtMs: input.fallbackUpdatedAtMs,
   });
 }
 

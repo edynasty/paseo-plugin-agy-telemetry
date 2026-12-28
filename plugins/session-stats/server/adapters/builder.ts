@@ -62,6 +62,7 @@ export interface ProviderSessionData {
   toolCount: number;
   toolTimeMs: number | null;
   modelTimeMsOverride?: number | null;
+  lastActivityMsOverride?: number | null;
   compactionCount?: number;
   contextMaxTokens?: number | null;
   contextUsedTokens?: number | null;
@@ -693,6 +694,24 @@ export function buildProviderTelemetrySnapshot(data: ProviderSessionData): Sessi
   const resolvedModelTimeMs =
     modelTimeMs > 0 ? Math.round(modelTimeMs) : data.modelTimeMsOverride && data.modelTimeMsOverride > 0 ? Math.round(data.modelTimeMsOverride) : null;
 
+  let lastGenTimestampMs: number | null = null;
+  for (const row of syntheticRows) {
+    if (typeof row.timestampMs === "number" && Number.isFinite(row.timestampMs) && row.timestampMs > 0) {
+      if (lastGenTimestampMs == null || row.timestampMs > lastGenTimestampMs) {
+        lastGenTimestampMs = row.timestampMs;
+      }
+    }
+  }
+  const overrideActivityMs = toPositiveNumber(data.lastActivityMsOverride);
+  const lastActivityMs =
+    lastGenTimestampMs != null && overrideActivityMs != null
+      ? Math.max(Math.round(lastGenTimestampMs), Math.round(overrideActivityMs))
+      : lastGenTimestampMs != null
+        ? Math.round(lastGenTimestampMs)
+        : overrideActivityMs != null
+          ? Math.round(overrideActivityMs)
+          : null;
+
   return {
     agentId: data.agentId,
     conversationId: data.conversationId,
@@ -741,6 +760,7 @@ export function buildProviderTelemetrySnapshot(data: ProviderSessionData): Sessi
     byResponseModel,
     context: buildContextBreakdown(contextUsed, contextMax, data.compactionCount ?? 0),
     subagents: data.subagents ?? null,
+    lastActivityMs,
     updatedAtMs: Date.now(),
   };
 }
