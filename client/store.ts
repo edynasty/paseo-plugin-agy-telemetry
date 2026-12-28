@@ -1,4 +1,8 @@
-import type { SessionTelemetrySnapshot, TelemetrySettingsValues } from "../shared/contracts";
+import {
+  TELEMETRY_AGENT_ID_METADATA_KEY,
+  type SessionTelemetrySnapshot,
+  type TelemetrySettingsValues,
+} from "../shared/contracts";
 
 const DEFAULT_SETTINGS: TelemetrySettingsValues = {
   currency: "USD",
@@ -39,11 +43,25 @@ function isComposerLike(value: unknown): value is ComposerLike {
 function extractMetadataAgentId(composer: ComposerLike | null): string | null {
   const metadata = composer?.agent?.metadata;
   if (!metadata || typeof metadata !== "object") return null;
-  for (const key of ["antigravity-accounts.agentId", "paseo.agentId"] as const) {
+  for (const key of ["antigravity-accounts.agentId", TELEMETRY_AGENT_ID_METADATA_KEY, "paseo.agentId"] as const) {
     const raw = metadata[key];
     if (typeof raw === "string" && raw.length > 0) return raw;
   }
   return null;
+}
+
+function composerContradictsEntry(
+  composer: ComposerLike,
+  entryItem: ComposerLike,
+): boolean {
+  const entryMetaId = extractMetadataAgentId(entryItem);
+  if (entryMetaId) {
+    // Callers already short-circuit when composer itself carries a metadata agentId, so an entry
+    // stamped with a concrete agentId cannot match a different or unstamped composer.
+    const composerMetaId = extractMetadataAgentId(composer);
+    if (composerMetaId !== entryMetaId) return true;
+  }
+  return false;
 }
 
 function normalizeProviderFamily(provider: string | null | undefined): string {
@@ -246,13 +264,14 @@ export class TelemetryStore {
     }
 
     const composerProvider = composerLike?.agent?.provider ?? null;
-    const visibleKnown = [...this.visibleAgents.keys()].filter((id) => this.knownAgents.has(id));
-    const visibleSet = new Set(visibleKnown);
+    const visibleAll = [...this.visibleAgents.keys()];
+    const visibleKnown = visibleAll.filter((id) => this.knownAgents.has(id));
+    const visibleSet = new Set(visibleAll);
 
     if (getComposers) {
       const candidates = [
-        ...visibleKnown,
-        ...[...this.knownAgents].filter((id) => !this.visibleAgents.has(id)),
+        ...visibleAll,
+        ...[...this.knownAgents].filter((id) => !visibleSet.has(id)),
       ];
       const liveEntries: Array<{ id: string; item: ComposerLike }> = [];
       for (const id of candidates) {
@@ -272,14 +291,14 @@ export class TelemetryStore {
       }
 
       if (composerLike?.agent) {
-        const providerEntries = composerProvider
-          ? liveEntries.filter((entry) =>
-              providersCompatible(
-                composerProvider,
-                entry.item.agent?.provider ?? this.knownProviderOf(entry.id),
-              ),
-            )
-          : liveEntries;
+        const providerEntries = liveEntries.filter((entry) => {
+          if (composerContradictsEntry(composerLike, entry.item)) return false;
+          if (!composerProvider) return true;
+          return providersCompatible(
+            composerProvider,
+            entry.item.agent?.provider ?? this.knownProviderOf(entry.id),
+          );
+        });
 
         const targetModel = composerLike.agent.model ?? null;
         const targetMode = composerLike.agent.mode ?? null;
@@ -288,33 +307,26 @@ export class TelemetryStore {
         const targetOptions = stableSerialize(composerLike.agent.options ?? null);
         const targetMeta = stableSerialize(composerLike.agent.metadata ?? null);
 
+        const matchesConfig = (item: ComposerLike): boolean =>
+          Boolean(item.agent) &&
+          (item.agent?.provider ?? null) === (composerProvider ?? null) &&
+          (item.agent?.model ?? null) === targetModel &&
+          (item.agent?.mode ?? null) === targetMode &&
+          (item.agent?.thinking ?? null) === targetThinking &&
+          stableSerialize(item.agent?.options ?? null) === targetOptions &&
+          stableSerialize(item.agent?.metadata ?? null) === targetMeta;
+
         const matchFingerprint = (entries: readonly { id: string; item: ComposerLike }[]): string | null => {
           if (!entries.length) return null;
           const tierA = uniqueMatch(
             entries,
             (item) =>
-              Boolean(item.agent) &&
-              (item.agent?.provider ?? null) === (composerProvider ?? null) &&
-              (item.agent?.model ?? null) === targetModel &&
-              (item.agent?.mode ?? null) === targetMode &&
-              (item.agent?.thinking ?? null) === targetThinking &&
-              (targetPrompt === null || (typeof item.prompt === "string" ? item.prompt : null) === targetPrompt) &&
-              stableSerialize(item.agent?.options ?? null) === targetOptions &&
-              stableSerialize(item.agent?.metadata ?? null) === targetMeta,
+              matchesConfig(item) &&
+              (targetPrompt === null || (typeof item.prompt === "string" ? item.prompt : null) === targetPrompt),
           );
           if (tierA) return tierA;
 
-          const tierB = uniqueMatch(
-            entries,
-            (item) =>
-              Boolean(item.agent) &&
-              (item.agent?.provider ?? null) === (composerProvider ?? null) &&
-              (item.agent?.model ?? null) === targetModel &&
-              (item.agent?.mode ?? null) === targetMode &&
-              (item.agent?.thinking ?? null) === targetThinking &&
-              stableSerialize(item.agent?.options ?? null) === targetOptions &&
-              stableSerialize(item.agent?.metadata ?? null) === targetMeta,
-          );
+          const tierB = uniqueMatch(entries, matchesConfig);
           if (tierB) return tierB;
 
           const tierC = uniqueMatch(
@@ -334,21 +346,26 @@ export class TelemetryStore {
             entries,
             (item) =>
               Boolean(item.agent?.provider) &&
-              providersCompatible(composerProvider, item.agent?.provider),
+              providersCompatible(composerProvider, item.agent?.provider) &&
+              (!targetModel || !item.agent?.model || item.agent.model === targetModel),
           );
         };
 
         const isLockedValid = (id: string | null | undefined): id is string => {
-          if (!id || !this.knownAgents.has(id)) return false;
+          if (!id || (!this.knownAgents.has(id) && !visibleSet.has(id))) return false;
           const lockedLive = liveEntries.filter((entry) => entry.id === id);
-          const liveProviderOk =
-            lockedLive.length === 0 ||
-            lockedLive.some((entry) => providersCompatible(composerProvider, entry.item.agent?.provider));
-          const knownProviderOk = providersCompatible(composerProvider, this.knownProviderOf(id));
-          return liveProviderOk && knownProviderOk;
+          if (lockedLive.length > 0) {
+            return lockedLive.some(
+              (entry) =>
+                !composerContradictsEntry(composerLike, entry.item) &&
+                providersCompatible(composerProvider, entry.item.agent?.provider) &&
+                matchesConfig(entry.item),
+            );
+          }
+          return providersCompatible(composerProvider, this.knownProviderOf(id));
         };
 
-        if (visibleKnown.length > 0) {
+        if (visibleAll.length > 0) {
           const visibleProviderEntries = providerEntries.filter((entry) => visibleSet.has(entry.id));
           const visibleActiveEntries = visibleProviderEntries.filter((entry) => !this.isClosedAgent(entry.id));
 
@@ -366,19 +383,26 @@ export class TelemetryStore {
           const compatibleVisible = composerProvider
             ? visibleKnown.filter((id) => {
                 const knownProvider = this.knownProviderOf(id);
-                return knownProvider !== null && providersCompatible(composerProvider, knownProvider);
+                if (knownProvider === null || !providersCompatible(composerProvider, knownProvider)) {
+                  return false;
+                }
+                const liveForId = liveEntries.filter((entry) => entry.id === id);
+                if (liveForId.length > 0 && liveForId.every((entry) => composerContradictsEntry(composerLike, entry.item))) {
+                  return false;
+                }
+                return true;
               })
             : visibleKnown;
-          if (compatibleVisible.length === 1) {
+          if (compatibleVisible.length === 1 && visibleAll.length === visibleKnown.length) {
             return compatibleVisible[0];
           }
-          if (compatibleVisible.length > 1) {
+          if (compatibleVisible.length > 1 && visibleAll.length === visibleKnown.length) {
             const activeCompatibleVisible = compatibleVisible.filter((id) => !this.isClosedAgent(id));
             if (activeCompatibleVisible.length === 1) {
               return activeCompatibleVisible[0];
             }
-            return null;
           }
+          return null;
         }
 
         const activeProviderEntries = providerEntries.filter((entry) => !this.isClosedAgent(entry.id));

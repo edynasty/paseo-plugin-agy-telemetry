@@ -9,7 +9,11 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
 import { ACCOUNTS_SCREEN_CONVERSATION_PARAM, AGENT_ID_METADATA_KEY } from "../shared/console/contracts";
 import { resolveSessionLastActivityMs } from "../shared/analytics-math";
-import type { ContextBreakdown, SessionTelemetrySnapshot } from "../shared/contracts";
+import {
+  TELEMETRY_AGENT_ID_METADATA_KEY,
+  type ContextBreakdown,
+  type SessionTelemetrySnapshot,
+} from "../shared/contracts";
 import {
   formatCount,
   formatCurrency,
@@ -147,6 +151,10 @@ function SessionStatsBody({
   const [selectedPointIdx, setSelectedPointIdx] = useState<number | null>(null);
   const [showMore, setShowMore] = useState(false);
   const [now, setNow] = useState(Date.now);
+
+  useEffect(() => {
+    setSelectedPointIdx(null);
+  }, [snap?.agentId]);
 
   useEffect(() => {
     setNow(Date.now());
@@ -934,7 +942,7 @@ export function createSessionStatsPopover(
 
 function readComposerMetadataAgentId(metadata: Readonly<Record<string, unknown>> | null | undefined): string | null {
   if (!metadata || typeof metadata !== "object") return null;
-  for (const key of [AGENT_ID_METADATA_KEY, "paseo.agentId"] as const) {
+  for (const key of [AGENT_ID_METADATA_KEY, TELEMETRY_AGENT_ID_METADATA_KEY, "paseo.agentId"] as const) {
     const raw = metadata[key];
     if (typeof raw === "string" && raw.length > 0) return raw;
   }
@@ -966,25 +974,32 @@ export function useResolvedComposerAgentId(
   useSyncExternalStore(telemetryStore.subscribe, telemetryStore.snapshot);
   const lockedAgentIdRef = useRef<string | null>(null);
   const lockedProviderRef = useRef<string | null>(null);
+  const lockedHadMetaIdRef = useRef(false);
 
   if (!enabled || composer.context !== "agent") {
     if (composer.context !== "agent") {
       lockedAgentIdRef.current = null;
       lockedProviderRef.current = null;
+      lockedHadMetaIdRef.current = false;
     }
     return null;
   }
 
   const provider = composer.agent.provider ?? null;
-  if (lockedProviderRef.current && provider && lockedProviderRef.current !== provider) {
+  const metaAgentId = readComposerMetadataAgentId(composer.agent.metadata);
+  if (
+    (lockedProviderRef.current && provider && lockedProviderRef.current !== provider) ||
+    (lockedHadMetaIdRef.current && !metaAgentId)
+  ) {
     lockedAgentIdRef.current = null;
     lockedProviderRef.current = null;
+    lockedHadMetaIdRef.current = false;
   }
 
-  const metaAgentId = readComposerMetadataAgentId(composer.agent.metadata);
   if (metaAgentId) {
     lockedAgentIdRef.current = metaAgentId;
     lockedProviderRef.current = provider;
+    lockedHadMetaIdRef.current = true;
     return metaAgentId;
   }
 
@@ -1000,8 +1015,12 @@ export function useResolvedComposerAgentId(
   if (resolvedId) {
     lockedAgentIdRef.current = resolvedId;
     lockedProviderRef.current = provider;
+    lockedHadMetaIdRef.current = false;
     return resolvedId;
   }
+  lockedAgentIdRef.current = null;
+  lockedProviderRef.current = null;
+  lockedHadMetaIdRef.current = false;
   return null;
 }
 

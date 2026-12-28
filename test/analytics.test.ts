@@ -55,6 +55,7 @@ import {
   type RequestEventRow,
   type SessionTelemetrySnapshot,
 } from "../shared/contracts";
+import { clearTelemetryAgentIdStamps, resolveSessionTelemetryBatch } from "../server/session";
 import {
   formatComposerActionLabel,
   formatCurrency,
@@ -947,6 +948,215 @@ describe("telemetry-store", () => {
     // 6. Split pane with two identical visible agents returns null without lockedAgentId (no blind guessing)
     store.mountVisibleAgent(closedSnap.agentId);
     assert.equal(store.resolveComposerAgentId({ ...sharedComposer }, () => [], null), null);
+  });
+
+  it("never leaks an old same-provider session when switching to a brand-new visible agent before knownAgents catches up", () => {
+    const store = new TelemetryStore();
+    const oldSnap = {
+      ...makeSessionSnapshot("806e2a0a-3280-4263-9f9c-b1496802a72b", "806e2a0a-3280-4263-9f9c-b1496802a72b", 5000),
+      provider: "lumencortex",
+      providerLabel: "LumenCortex",
+    };
+    const sharedComposer = {
+      context: "agent",
+      prompt: "",
+      agent: {
+        provider: "lumencortex",
+        model: "local/deepseek-v4.1-flash",
+        mode: "full",
+        thinking: "max",
+        options: { auto_accept: true },
+        metadata: {},
+      },
+    };
+
+    store.trackAgent(oldSnap.agentId, { provider: "lumencortex", status: "idle" });
+    store.setSession(oldSnap.agentId, oldSnap);
+
+    // User switches to brand-new agent 9390c58e (step 1 thinking, not yet in knownAgents)
+    const newId = "9390c58e-26aa-41bc-b2ae-480c42ac8fa3";
+    store.mountVisibleAgent(newId);
+
+    const getComposersWithNew = (id: string) =>
+      id === oldSnap.agentId || id === newId ? [{ ...sharedComposer }] : [];
+    const getComposersWithoutNew = (id: string) =>
+      id === oldSnap.agentId ? [{ ...sharedComposer }] : [];
+
+    // When getComposers knows newId, resolve directly to newId even with stale lockedAgentId = oldSnap.agentId
+    assert.equal(
+      store.resolveComposerAgentId({ ...sharedComposer }, getComposersWithNew, oldSnap.agentId),
+      newId,
+    );
+    // When getComposers does not return newId yet, return null instead of falling through to oldSnap
+    assert.equal(
+      store.resolveComposerAgentId({ ...sharedComposer }, getComposersWithoutNew, oldSnap.agentId),
+      null,
+    );
+  });
+
+  it("rejects stale lockedAgentId and provider-only fallback when metadata agentId, nonce, or model contradicts the composer", () => {
+    const store = new TelemetryStore();
+    const oldId = "806e2a0a-3280-4263-9f9c-b1496802a72b";
+    const newId = "9390c58e-26aa-41bc-b2ae-480c42ac8fa3";
+    store.trackAgent(oldId, { provider: "lumencortex", status: "idle" });
+    store.setSession(oldId, {
+      ...makeSessionSnapshot(oldId, oldId, 5000),
+      provider: "lumencortex",
+      providerLabel: "LumenCortex",
+    });
+
+    const oldStampedComposer = {
+      context: "agent",
+      prompt: "",
+      agent: {
+        provider: "lumencortex",
+        model: "local/deepseek-v4.1-flash",
+        mode: "full",
+        thinking: "max",
+        options: { auto_accept: true },
+        metadata: { "paseo-telemetry.agentId": oldId },
+      },
+    };
+    const newUnstampedComposer = {
+      context: "agent",
+      prompt: "",
+      agent: {
+        provider: "lumencortex",
+        model: "local/deepseek-v4.1-flash",
+        mode: "full",
+        thinking: "max",
+        options: { auto_accept: true },
+        metadata: {},
+      },
+    };
+    const newStampedComposer = {
+      context: "agent",
+      prompt: "",
+      agent: {
+        provider: "lumencortex",
+        model: "local/deepseek-v4.1-flash",
+        mode: "full",
+        thinking: "max",
+        options: { auto_accept: true },
+        metadata: { "paseo-telemetry.agentId": newId },
+      },
+    };
+    const diffModelComposer = {
+      context: "agent",
+      prompt: "",
+      agent: {
+        provider: "lumencortex",
+        model: "local-anthropic/claude-sonnet-5-6",
+        mode: "full",
+        thinking: "xhigh",
+        options: { auto_accept: true },
+        metadata: {},
+      },
+    };
+
+    const getOnlyOld = (id: string) => (id === oldId ? [{ ...oldStampedComposer }] : []);
+
+    // Unstamped new session must NOT match stamped old session via lockedAgentId or provider-only fallback
+    assert.equal(store.resolveComposerAgentId(newUnstampedComposer, getOnlyOld, oldId), null);
+    // Different-model same-provider session must NOT match old session
+    assert.equal(store.resolveComposerAgentId(diffModelComposer, getOnlyOld, oldId), null);
+
+    // Even when BOTH tabs are mounted in background and new session is still unstamped, old stamped session is rejected
+    store.trackAgent(newId, { provider: "lumencortex", status: "running" });
+    store.mountVisibleAgent(oldId);
+    store.mountVisibleAgent(newId);
+    const getOldStampedNewUnstamped = (id: string) =>
+      id === oldId ? [{ ...oldStampedComposer }] : id === newId ? [{ ...newUnstampedComposer }] : [];
+    assert.equal(store.resolveComposerAgentId(newUnstampedComposer, getOldStampedNewUnstamped, oldId), newId);
+
+    // Once new session is stamped too, metadata agentId wins directly regardless of lockedAgentId
+    const getBoth = (id: string) =>
+      id === oldId ? [{ ...oldStampedComposer }] : id === newId ? [{ ...newStampedComposer }] : [];
+    assert.equal(store.resolveComposerAgentId(newStampedComposer, getBoth, oldId), newId);
+    assert.equal(store.resolveComposerAgentId(oldStampedComposer, getBoth, newId), oldId);
+  });
+
+  it("stamps paseo-telemetry.agentId on active non-AGY agents once during session telemetry batch polling and skips closed or already-stamped agents", async () => {
+    const writes: Array<{ id: string; patch: Record<string, unknown> }> = [];
+    const agents: Record<string, any> = {
+      "lc-running": {
+        id: "lc-running",
+        provider: "lumencortex",
+        status: "running",
+        archivedAt: null,
+        model: "local/deepseek-v4.1-flash",
+        metadata: {},
+        lastUsage: null,
+      },
+      "lc-idle": {
+        id: "lc-idle",
+        provider: "lumencortex",
+        status: "idle",
+        archivedAt: null,
+        model: "local/deepseek-v4.1-flash",
+        metadata: {},
+        lastUsage: null,
+      },
+      "lc-closed": {
+        id: "lc-closed",
+        provider: "lumencortex",
+        status: "closed",
+        archivedAt: null,
+        model: "local/deepseek-v4.1-flash",
+        metadata: {},
+        lastUsage: null,
+      },
+      "agy-stamped": {
+        id: "agy-stamped",
+        provider: "antigravity",
+        status: "idle",
+        archivedAt: null,
+        model: "gemini-4-neon",
+        metadata: { "antigravity-accounts.agentId": "agy-stamped" },
+        lastUsage: null,
+      },
+    };
+    const fakeContext = {
+      paseo: {
+        agents: {
+          ref(id: string) {
+            return {
+              current: () => agents[id] ?? null,
+              refresh: async () => (agents[id] ? { agent: agents[id] } : null),
+              setMetadata: async (patch: Record<string, unknown>) => {
+                writes.push({ id, patch });
+                if (agents[id]) {
+                  agents[id].metadata = { ...agents[id].metadata, ...patch };
+                }
+              },
+            };
+          },
+        },
+      },
+    };
+
+    clearTelemetryAgentIdStamps();
+    const ids = ["lc-running", "lc-idle", "lc-closed", "agy-stamped"];
+    try {
+      await resolveSessionTelemetryBatch(ids, "promo", fakeContext as never);
+      await new Promise((r) => setTimeout(r, 20));
+
+      assert.deepEqual(
+        writes.sort((a, b) => a.id.localeCompare(b.id)),
+        [
+          { id: "lc-idle", patch: { "paseo-telemetry.agentId": "lc-idle" } },
+          { id: "lc-running", patch: { "paseo-telemetry.agentId": "lc-running" } },
+        ],
+      );
+
+      // Second poll must not re-write metadata for already-stamped agents
+      const countAfterFirst = writes.length;
+      await resolveSessionTelemetryBatch(ids, "promo", fakeContext as never);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(writes.length, countAfterFirst);
+    } finally {
+      clearTelemetryAgentIdStamps();
+    }
   });
 
   it("prefers the last non-compactor response model in adapter snapshots", () => {

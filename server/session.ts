@@ -11,6 +11,7 @@ import {
 import {
   formatProviderDisplayName,
   isAntigravityProvider,
+  TELEMETRY_AGENT_ID_METADATA_KEY,
   type RequestEventRow,
   type SessionChartPoint,
   type SessionSubagentSummary,
@@ -28,6 +29,66 @@ import { isValidConversationId, locateConversationDb } from "./paths";
 import { readTranscriptMetrics } from "./transcript";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_STAMPED_AGENTS = 2048;
+const stampedTelemetryAgents = new Set<string>();
+const stampingTelemetryAgents = new Set<string>();
+
+export function hasAgentIdMetadata(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+  agentId: string,
+): boolean {
+  if (!metadata || typeof metadata !== "object") return false;
+  return (
+    metadata["antigravity-accounts.agentId"] === agentId ||
+    metadata[TELEMETRY_AGENT_ID_METADATA_KEY] === agentId ||
+    metadata["paseo.agentId"] === agentId
+  );
+}
+
+export function stampTelemetryAgentId(
+  paseo: PluginHandlerContext["paseo"] | null | undefined,
+  agentId: string,
+  metadata?: Readonly<Record<string, unknown>> | null,
+): void {
+  if (!paseo || !agentId) return;
+  if (hasAgentIdMetadata(metadata, agentId)) {
+    if (!stampedTelemetryAgents.has(agentId)) {
+      if (stampedTelemetryAgents.size >= MAX_STAMPED_AGENTS) {
+        const oldest = stampedTelemetryAgents.values().next().value;
+        if (oldest !== undefined) stampedTelemetryAgents.delete(oldest);
+      }
+      stampedTelemetryAgents.add(agentId);
+    }
+    return;
+  }
+  if (stampedTelemetryAgents.has(agentId) || stampingTelemetryAgents.has(agentId)) return;
+  let ref: ReturnType<PluginHandlerContext["paseo"]["agents"]["ref"]>;
+  try {
+    ref = paseo.agents.ref(agentId);
+  } catch {
+    return;
+  }
+  if (!ref || typeof ref.setMetadata !== "function") return;
+  stampingTelemetryAgents.add(agentId);
+  void ref
+    .setMetadata({ [TELEMETRY_AGENT_ID_METADATA_KEY]: agentId })
+    .then(() => {
+      if (stampedTelemetryAgents.size >= MAX_STAMPED_AGENTS) {
+        const oldest = stampedTelemetryAgents.values().next().value;
+        if (oldest !== undefined) stampedTelemetryAgents.delete(oldest);
+      }
+      stampedTelemetryAgents.add(agentId);
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      stampingTelemetryAgents.delete(agentId);
+    });
+}
+
+export function clearTelemetryAgentIdStamps(): void {
+  stampedTelemetryAgents.clear();
+  stampingTelemetryAgents.clear();
+}
 
 export function conversationIdFromPersistence(persistence: unknown): string | null {
   if (!persistence) return null;
@@ -364,6 +425,10 @@ export async function resolveSessionTelemetryBatch(
       if (!snapshot) {
         sessions[agentId] = null;
         continue;
+      }
+
+      if (!snapshot.archivedAt && snapshot.status !== "closed") {
+        stampTelemetryAgentId(context.paseo, agentId, snapshot.metadata);
       }
 
       const provider = String(snapshot.provider || snapshot.persistence?.provider || "").trim();

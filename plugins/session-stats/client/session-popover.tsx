@@ -8,7 +8,11 @@ import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
 import { resolveSessionLastActivityMs } from "../shared/analytics-math";
-import type { ContextBreakdown, SessionTelemetrySnapshot } from "../shared/contracts";
+import {
+  TELEMETRY_AGENT_ID_METADATA_KEY,
+  type ContextBreakdown,
+  type SessionTelemetrySnapshot,
+} from "../shared/contracts";
 import {
   formatCount,
   formatCurrency,
@@ -159,6 +163,10 @@ function SessionStatsBody({
   const [selectedPointIdx, setSelectedPointIdx] = useState<number | null>(null);
   const [showMore, setShowMore] = useState(false);
   const [now, setNow] = useState(Date.now);
+
+  useEffect(() => {
+    setSelectedPointIdx(null);
+  }, [snap?.agentId]);
 
   useEffect(() => {
     setNow(Date.now());
@@ -656,6 +664,15 @@ export function createSessionStatsPopover() {
   };
 }
 
+function readComposerMetadataAgentId(metadata: Readonly<Record<string, unknown>> | null | undefined): string | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  for (const key of ["antigravity-accounts.agentId", TELEMETRY_AGENT_ID_METADATA_KEY, AGENT_ID_METADATA_KEY] as const) {
+    const raw = metadata[key];
+    if (typeof raw === "string" && raw.length > 0) return raw;
+  }
+  return null;
+}
+
 function useComposerSessionSnapshot(
   client: PluginClientContext,
   composer: ReturnType<typeof useComposer>,
@@ -663,19 +680,33 @@ function useComposerSessionSnapshot(
 ): SessionTelemetrySnapshot | null {
   const lockedAgentIdRef = useRef<string | null>(null);
   const lockedProviderRef = useRef<string | null>(null);
+  const lockedHadMetaIdRef = useRef(false);
 
   if (!enabled || composer.context !== "agent") {
     if (composer.context !== "agent") {
       lockedAgentIdRef.current = null;
       lockedProviderRef.current = null;
+      lockedHadMetaIdRef.current = false;
     }
     return null;
   }
 
   const provider = composer.agent.provider ?? null;
-  if (lockedProviderRef.current && provider && lockedProviderRef.current !== provider) {
+  const metaAgentId = readComposerMetadataAgentId(composer.agent.metadata);
+  if (
+    (lockedProviderRef.current && provider && lockedProviderRef.current !== provider) ||
+    (lockedHadMetaIdRef.current && !metaAgentId)
+  ) {
     lockedAgentIdRef.current = null;
     lockedProviderRef.current = null;
+    lockedHadMetaIdRef.current = false;
+  }
+
+  if (metaAgentId) {
+    lockedAgentIdRef.current = metaAgentId;
+    lockedProviderRef.current = provider;
+    lockedHadMetaIdRef.current = true;
+    return telemetryStore.getSession(metaAgentId) ?? null;
   }
 
   const resolvedId = telemetryStore.resolveComposerAgentId(
@@ -686,8 +717,12 @@ function useComposerSessionSnapshot(
   if (resolvedId) {
     lockedAgentIdRef.current = resolvedId;
     lockedProviderRef.current = provider;
+    lockedHadMetaIdRef.current = false;
     return telemetryStore.getSession(resolvedId) ?? null;
   }
+  lockedAgentIdRef.current = null;
+  lockedProviderRef.current = null;
+  lockedHadMetaIdRef.current = false;
   return null;
 }
 

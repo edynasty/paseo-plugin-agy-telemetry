@@ -2,6 +2,8 @@ import { defineRpc, defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { SUPPORTED_CURRENCIES } from "./format";
 
+export const TELEMETRY_AGENT_ID_METADATA_KEY = "paseo-telemetry.agentId";
+
 export const TIME_RANGE_KEYS = [
   "24h",
   "today",
