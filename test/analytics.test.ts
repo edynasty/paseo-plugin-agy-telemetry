@@ -14,9 +14,16 @@ import {
   readJsonlIncremental,
   type SqliteModule,
 } from "../server/adapters/builder";
+import { resolveNonAgySessionTelemetry } from "../server/adapters";
 import { clearClaudeCache, readClaudeSessionTelemetry } from "../server/adapters/claude";
 import { clearCodexCache, readCodexSessionTelemetry } from "../server/adapters/codex";
 import { clearDevinCache, readDevinSessionTelemetry } from "../server/adapters/devin";
+import {
+  clearLumenCortexCache,
+  computeLumenCortexWorkspaceKey,
+  locateLumenCortexDbPath,
+  readLumenCortexSessionTelemetry,
+} from "../server/adapters/lumencortex";
 import { clearOmpCache, readOmpSessionTelemetry } from "../server/adapters/omp";
 import { clearOpenCodeCache, readOpenCodeSessionTelemetry } from "../server/adapters/opencode";
 import {
@@ -2849,6 +2856,714 @@ describe("multi-provider formatters, pricing & adapters", () => {
       assert.equal(splitSnap.totalTokens, 7_300);
     } finally {
       clearTurnTracker();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("computes LumenCortex workspace keys and resolves per-step, aggregate-only, mixed, and subagent telemetry from lumencortex.db", () => {
+    const { sqlite, openWritable } = createTestSqlite();
+    const dir = mkdtempSync(join(tmpdir(), "agy-tel-lc-"));
+    clearLumenCortexCache();
+
+    const createLcSchema = (db: ReturnType<typeof openWritable>) => {
+      db.exec(`
+        CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          status TEXT NOT NULL,
+          provider TEXT,
+          model TEXT,
+          model_ref TEXT,
+          goal TEXT NOT NULL DEFAULT '',
+          metadata_json TEXT NOT NULL DEFAULT '{}',
+          final TEXT,
+          usage_json TEXT,
+          error_json TEXT
+        );
+        CREATE TABLE session_messages (
+          session_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          role TEXT NOT NULL,
+          json TEXT NOT NULL,
+          reasoning_text TEXT
+        );
+        CREATE TABLE agent_steps (
+          session_id TEXT NOT NULL,
+          step INTEGER NOT NULL,
+          json TEXT NOT NULL
+        );
+        CREATE TABLE request_envelopes (
+          request_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          run_id TEXT,
+          step INTEGER NOT NULL,
+          attempt INTEGER NOT NULL DEFAULT 0,
+          purpose TEXT NOT NULL DEFAULT 'main',
+          state TEXT NOT NULL DEFAULT 'answered',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          effort_json TEXT
+        );
+        CREATE TABLE runtime_events (
+          cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          run_id TEXT,
+          sequence INTEGER NOT NULL,
+          type TEXT NOT NULL,
+          event_json TEXT NOT NULL
+        );
+        CREATE TABLE session_relations (
+          child_session_id TEXT PRIMARY KEY,
+          parent_session_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          metadata_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE child_run_spend (
+          session_id TEXT NOT NULL,
+          run_id TEXT NOT NULL,
+          requests INTEGER NOT NULL,
+          tools INTEGER NOT NULL,
+          tokens INTEGER NOT NULL,
+          cost REAL NOT NULL,
+          unpriced INTEGER NOT NULL,
+          uncertain_usage INTEGER NOT NULL DEFAULT 0
+        );
+      `);
+    };
+
+    try {
+      // Exact match against real LumenCortex runtime/statedir.go workspaceKey
+      assert.equal(computeLumenCortexWorkspaceKey("/private/tmp"), "tmp-11fe14a563f7aed6");
+
+      const stateRoot = join(dir, "state-workspaces");
+      const workDir = join(dir, "my-workspace");
+      mkdirSync(workDir, { recursive: true });
+      const wsKey = computeLumenCortexWorkspaceKey(workDir);
+      const wsDbDir = join(stateRoot, wsKey);
+      mkdirSync(wsDbDir, { recursive: true });
+      const dbPath = join(wsDbDir, "lumencortex.db");
+
+      const db = openWritable(dbPath);
+      createLcSchema(db);
+
+      // --- Session 1: Modern per-step data.usage in runtime_events (llm.complete) ---
+      const sid1 = "session_per_step_001";
+      db.prepare(
+        "INSERT INTO sessions (id, created_at, updated_at, status, provider, model, model_ref, usage_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        sid1,
+        "2026-12-28T10:00:00.000Z",
+        "2026-12-28T10:01:00.000Z",
+        "completed",
+        "local",
+        "combo/deepseek-v4.1-flash",
+        "local/deepseek-v4.1-flash",
+        JSON.stringify({
+          promptTokens: 120_000,
+          completionTokens: 4_500,
+          totalTokens: 124_500,
+          requests: 3,
+          inputUsage: {
+            ordinary: { tokens: 20_000, known: 3 },
+            cacheRead: { tokens: 100_000, known: 3 },
+            cacheWrite: { tokens: 0, known: 0 },
+          },
+          outputUsage: { reasoning: { tokens: 2_500, known: 3 } },
+        }),
+      );
+      db.prepare("INSERT INTO session_messages VALUES (?, ?, ?, ?, ?)").run(sid1, 0, "user", "{}", null);
+      db.prepare("INSERT INTO session_messages VALUES (?, ?, ?, ?, ?)").run(sid1, 3, "user", "{}", null);
+
+      db.prepare("INSERT INTO agent_steps VALUES (?, ?, ?)").run(
+        sid1,
+        1,
+        JSON.stringify({
+          step: 1,
+          modelRef: "local/deepseek-v4.1-flash",
+          promptTokens: 30_000,
+          contextBudget: { contextLimit: 320_000 },
+          toolCalls: [{ id: "tc-1", name: "bash" }],
+        }),
+      );
+      db.prepare("INSERT INTO agent_steps VALUES (?, ?, ?)").run(
+        sid1,
+        2,
+        JSON.stringify({
+          step: 2,
+          modelRef: "local/deepseek-v4.1-flash",
+          promptTokens: 40_000,
+          contextBudget: { contextLimit: 320_000 },
+          toolCalls: [],
+        }),
+      );
+      db.prepare("INSERT INTO agent_steps VALUES (?, ?, ?)").run(
+        sid1,
+        3,
+        JSON.stringify({
+          step: 3,
+          modelRef: "local/deepseek-v4.1-flash",
+          promptTokens: 50_000,
+          contextBudget: { contextLimit: 320_000 },
+          toolCalls: [],
+        }),
+      );
+
+      db.prepare(
+        "INSERT INTO request_envelopes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        "rq-1",
+        sid1,
+        "run-1",
+        1,
+        0,
+        "main",
+        "answered",
+        "2026-12-28T10:00:00.000Z",
+        "2026-12-28T10:00:10.000Z",
+        JSON.stringify({ requested: "max", effective: "max" }),
+      );
+      db.prepare(
+        "INSERT INTO request_envelopes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        "rq-2",
+        sid1,
+        "run-1",
+        2,
+        0,
+        "main",
+        "answered",
+        "2026-12-28T10:00:12.000Z",
+        "2026-12-28T10:00:22.000Z",
+        JSON.stringify({ requested: "high", effective: "high" }),
+      );
+      db.prepare(
+        "INSERT INTO request_envelopes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        "rq-3",
+        sid1,
+        "run-2",
+        3,
+        0,
+        "main",
+        "answered",
+        "2026-12-28T10:00:30.000Z",
+        "2026-12-28T10:00:50.000Z",
+        JSON.stringify({ requested: "max", effective: "max" }),
+      );
+      db.prepare(
+        "INSERT INTO request_envelopes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        "rq-compact",
+        sid1,
+        "run-2",
+        3,
+        0,
+        "compaction",
+        "answered",
+        "2026-12-28T10:00:25.000Z",
+        "2026-12-28T10:00:27.000Z",
+        null,
+      );
+
+      const perStepCompletes = [
+        {
+          seq: 1,
+          id: "ev-1",
+          at: "2026-12-28T10:00:10.000Z",
+          step: 1,
+          requestId: "rq-1",
+          elapsedMs: 10_000,
+          promptTokens: 30_000,
+          cacheRead: 20_000,
+          completionTokens: 1_000,
+          reasoning: 500,
+        },
+        {
+          seq: 5,
+          id: "ev-2",
+          at: "2026-12-28T10:00:22.000Z",
+          step: 2,
+          requestId: "rq-2",
+          elapsedMs: 10_000,
+          promptTokens: 40_000,
+          cacheRead: 35_000,
+          completionTokens: 1_500,
+          reasoning: 1_000,
+        },
+        {
+          seq: 9,
+          id: "ev-3",
+          at: "2026-12-28T10:00:50.000Z",
+          step: 3,
+          requestId: "rq-3",
+          elapsedMs: 20_000,
+          promptTokens: 50_000,
+          cacheRead: 45_000,
+          completionTokens: 2_000,
+          reasoning: 1_000,
+        },
+      ];
+      for (const c of perStepCompletes) {
+        db.prepare(
+          "INSERT INTO runtime_events (id, session_id, run_id, sequence, type, event_json) VALUES (?, ?, ?, ?, ?, ?)",
+        ).run(
+          c.id,
+          sid1,
+          "run-1",
+          c.seq,
+          "llm.complete",
+          JSON.stringify({
+            id: c.id,
+            at: c.at,
+            type: "llm.complete",
+            sessionId: sid1,
+            data: {
+              step: c.step,
+              requestId: c.requestId,
+              model: "combo/deepseek-v4.1-flash",
+              modelRef: "local/deepseek-v4.1-flash",
+              provider: "local",
+              purpose: "main",
+              elapsedMs: c.elapsedMs,
+              usage: {
+                promptTokens: c.promptTokens,
+                completionTokens: c.completionTokens,
+                totalTokens: c.promptTokens + c.completionTokens,
+                inputUsage: {
+                  cacheRead: { tokens: c.cacheRead, known: 1 },
+                  cacheWrite: { tokens: 0, known: 0 },
+                  ordinary: { tokens: c.promptTokens - c.cacheRead, known: 1 },
+                },
+                outputUsage: {
+                  reasoning: { tokens: c.reasoning, known: 1 },
+                },
+              },
+            },
+          }),
+        );
+      }
+      db.prepare(
+        "INSERT INTO runtime_events (id, session_id, run_id, sequence, type, event_json) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run(
+        "ev-t1",
+        sid1,
+        "run-1",
+        2,
+        "tool.start",
+        JSON.stringify({
+          id: "ev-t1",
+          correlationId: "tc-1",
+          at: "2026-12-28T10:00:10.500Z",
+          type: "tool.start",
+          data: { name: "bash" },
+        }),
+      );
+      db.prepare(
+        "INSERT INTO runtime_events (id, session_id, run_id, sequence, type, event_json) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run(
+        "ev-t2",
+        sid1,
+        "run-1",
+        3,
+        "tool.end",
+        JSON.stringify({
+          id: "ev-t2",
+          correlationId: "tc-1",
+          at: "2026-12-28T10:00:12.000Z",
+          type: "tool.end",
+          data: { name: "bash", ok: true },
+        }),
+      );
+      db.prepare(
+        "INSERT INTO runtime_events (id, session_id, run_id, sequence, type, event_json) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run(
+        "ev-retry",
+        sid1,
+        "run-1",
+        4,
+        "provider.retry",
+        JSON.stringify({ id: "ev-retry", at: "2026-12-28T10:00:11.000Z", type: "provider.retry", data: {} }),
+      );
+
+      // Subagent relation + spend
+      db.prepare(
+        "INSERT INTO sessions (id, created_at, updated_at, status, provider, model, model_ref, usage_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        "session_child_001",
+        "2026-12-28T10:00:15.000Z",
+        "2026-12-28T10:00:19.000Z",
+        "completed",
+        "local",
+        "combo/deepseek-v4.1-flash",
+        "local/deepseek-v4.1-flash",
+        null,
+      );
+      db.prepare("INSERT INTO session_relations VALUES (?, ?, ?, ?, ?)").run(
+        "session_child_001",
+        sid1,
+        "subagent",
+        "2026-12-28T10:00:15.000Z",
+        "{}",
+      );
+      db.prepare("INSERT INTO child_run_spend VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+        sid1,
+        "child-run-1",
+        2,
+        1,
+        15_000,
+        0.02,
+        0,
+        0,
+      );
+
+      // --- Session 2: Legacy aggregate-only sessions.usage_json (no data.usage on llm.complete) ---
+      const sid2 = "session_legacy_agg_002";
+      db.prepare(
+        "INSERT INTO sessions (id, created_at, updated_at, status, provider, model, model_ref, usage_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        sid2,
+        "2026-12-28T01:07:06.000Z",
+        "2026-12-28T01:14:22.000Z",
+        "completed",
+        "local",
+        "combo/deepseek-v4.1-flash",
+        "local/deepseek-v4.1-flash",
+        JSON.stringify({
+          promptTokens: 1_273_754,
+          completionTokens: 57_540,
+          totalTokens: 1_331_294,
+          requests: 20,
+          inputUsage: {
+            ordinary: { tokens: 90_808, known: 19, derived: 19 },
+            cacheRead: { tokens: 1_133_568, known: 19 },
+            cacheWrite: { tokens: 0, known: 0 },
+          },
+          outputUsage: { reasoning: { tokens: 36_342, known: 11 } },
+        }),
+      );
+      db.prepare("INSERT INTO session_messages VALUES (?, ?, ?, ?, ?)").run(sid2, 0, "user", "{}", null);
+      db.prepare("INSERT INTO agent_steps VALUES (?, ?, ?)").run(
+        sid2,
+        20,
+        JSON.stringify({
+          step: 20,
+          modelRef: "local/deepseek-v4.1-flash",
+          promptTokens: 63_907,
+          contextBudget: { contextLimit: 320_000 },
+          toolCalls: [{ id: "tc-agg-1", name: "bash" }],
+        }),
+      );
+      db.prepare(
+        "INSERT INTO request_envelopes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        "rq-agg-20",
+        sid2,
+        "run-agg",
+        20,
+        0,
+        "main",
+        "answered",
+        "2026-12-28T01:14:13.000Z",
+        "2026-12-28T01:14:22.000Z",
+        JSON.stringify({ requested: "max", effective: "max" }),
+      );
+      db.prepare(
+        "INSERT INTO runtime_events (id, session_id, run_id, sequence, type, event_json) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run(
+        "ev-agg-1",
+        sid2,
+        "run-agg",
+        1,
+        "llm.complete",
+        JSON.stringify({
+          id: "ev-agg-1",
+          at: "2026-12-28T01:10:00.000Z",
+          type: "llm.complete",
+          data: { step: 1, modelRef: "local/deepseek-v4.1-flash", elapsedMs: 200_000 },
+        }),
+      );
+      db.prepare(
+        "INSERT INTO runtime_events (id, session_id, run_id, sequence, type, event_json) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run(
+        "ev-agg-2",
+        sid2,
+        "run-agg",
+        2,
+        "llm.complete",
+        JSON.stringify({
+          id: "ev-agg-2",
+          at: "2026-12-28T01:14:22.000Z",
+          type: "llm.complete",
+          data: { step: 20, modelRef: "local/deepseek-v4.1-flash", elapsedMs: 226_682 },
+        }),
+      );
+
+      // --- Session 3: Mixed upgrade session (step 1 has no data.usage, step 2 has data.usage) ---
+      const sid3 = "session_mixed_003";
+      db.prepare(
+        "INSERT INTO sessions (id, created_at, updated_at, status, provider, model, model_ref, usage_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        sid3,
+        "2026-12-28T11:00:00.000Z",
+        "2026-12-28T11:02:00.000Z",
+        "completed",
+        "local",
+        "combo/deepseek-v4.1-flash",
+        "local/deepseek-v4.1-flash",
+        JSON.stringify({
+          promptTokens: 100_000,
+          completionTokens: 3_000,
+          totalTokens: 103_000,
+          requests: 2,
+          inputUsage: { cacheRead: { tokens: 80_000, known: 2 } },
+          outputUsage: { reasoning: { tokens: 1_500, known: 2 } },
+        }),
+      );
+      db.prepare(
+        "INSERT INTO runtime_events (id, session_id, run_id, sequence, type, event_json) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run(
+        "ev-mix-1",
+        sid3,
+        "run-mix",
+        1,
+        "llm.complete",
+        JSON.stringify({
+          id: "ev-mix-1",
+          at: "2026-12-28T11:00:10.000Z",
+          type: "llm.complete",
+          data: { step: 1, modelRef: "local/deepseek-v4.1-flash", elapsedMs: 10_000 },
+        }),
+      );
+      db.prepare(
+        "INSERT INTO runtime_events (id, session_id, run_id, sequence, type, event_json) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run(
+        "ev-mix-2",
+        sid3,
+        "run-mix",
+        2,
+        "llm.complete",
+        JSON.stringify({
+          id: "ev-mix-2",
+          at: "2026-12-28T11:01:00.000Z",
+          type: "llm.complete",
+          data: {
+            step: 2,
+            modelRef: "local/deepseek-v4.1-flash",
+            elapsedMs: 10_000,
+            usage: {
+              promptTokens: 60_000,
+              completionTokens: 1_000,
+              totalTokens: 61_000,
+              inputUsage: { cacheRead: { tokens: 50_000, known: 1 } },
+              outputUsage: { reasoning: { tokens: 500, known: 1 } },
+            },
+          },
+        }),
+      );
+
+      db.close();
+
+      // Verify DB locator via cwd AND via stateRoot scan when cwd is omitted
+      assert.equal(locateLumenCortexDbPath({ cwd: workDir, sessionId: sid1, stateRoot, sqlite }), dbPath);
+      assert.equal(locateLumenCortexDbPath({ cwd: null, sessionId: sid1, stateRoot, sqlite }), dbPath);
+
+      // 1. Per-step session verification
+      const snap1 = readLumenCortexSessionTelemetry({
+        agentId: "agent-lc-1",
+        sessionId: sid1,
+        cwd: workDir,
+        model: null,
+        pricingMode: "promo",
+        stateRoot,
+        sqlite,
+      });
+      assert.ok(snap1);
+      SessionTelemetrySnapshotSchema.parse(snap1);
+      assert.equal(snap1.source, "lumencortex");
+      assert.equal(snap1.providerLabel, "LumenCortex");
+      assert.equal(snap1.telemetryTier, "standard");
+      assert.equal(snap1.turnCount, 2);
+      assert.equal(snap1.requests, 3);
+      assert.equal(snap1.recentSeries.length, 3);
+      assert.equal(snap1.inputTokens, 20_000);
+      assert.equal(snap1.cacheReadTokens, 100_000);
+      assert.equal(snap1.outputTokens, 4_500);
+      assert.equal(snap1.thinkingTokens, 2_500);
+      assert.equal(snap1.totalTokens, 124_500);
+      assert.equal(snap1.cacheHitPct, 83.3);
+      assert.equal(snap1.modelTimeMs, 40_000);
+      assert.equal(snap1.avgTps, 112.5);
+      assert.equal(snap1.toolCount, 1);
+      assert.equal(snap1.toolTimeMs, 1500);
+      assert.equal(snap1.retryCount, 1);
+      assert.equal(snap1.latestEffort, "max");
+      assert.equal(snap1.context?.usedTokens, 50_000);
+      assert.equal(snap1.context?.maxTokens, 320_000);
+      assert.equal(snap1.context?.compactionCount, 1);
+      assert.deepEqual(snap1.subagents, {
+        count: 1,
+        requests: 2,
+        errorCount: 0,
+        totalTokens: 15_000,
+        costUsd: 0.02,
+      });
+      assert.equal(snap1.lastActivityMs, Date.parse("2026-12-28T10:01:00.000Z"));
+
+      // 2. Legacy aggregate-only session (mirrors 806e2a0a when Paseo LastUsage is null!)
+      const snap2 = readLumenCortexSessionTelemetry({
+        agentId: "agent-lc-2",
+        sessionId: sid2,
+        cwd: workDir,
+        model: "local/deepseek-v4.1-flash",
+        pricingMode: "promo",
+        stateRoot,
+        sqlite,
+      });
+      assert.ok(snap2);
+      SessionTelemetrySnapshotSchema.parse(snap2);
+      assert.equal(snap2.source, "lumencortex");
+      assert.equal(snap2.telemetryTier, "standard");
+      assert.equal(snap2.inputTokens, 140_186);
+      assert.equal(snap2.cacheReadTokens, 1_133_568);
+      assert.equal(snap2.outputTokens, 57_540);
+      assert.equal(snap2.thinkingTokens, 36_342);
+      assert.equal(snap2.totalTokens, 1_331_294);
+      assert.equal(snap2.cacheHitPct, 89);
+      assert.equal(snap2.modelTimeMs, 426_682);
+      assert.equal(snap2.avgTps, 134.9);
+      assert.equal(snap2.recentSeries.length, 1);
+      assert.equal(snap2.requests, 20);
+      assert.equal(snap2.successCount, 20);
+      assert.equal(snap2.latestEffort, "max");
+      assert.equal(snap2.context?.usedTokens, 63_907);
+      assert.equal(snap2.context?.maxTokens, 320_000);
+      assert.equal(snap2.lastActivityMs, Date.parse("2026-12-28T01:14:22.000Z"));
+
+      // 3. Mixed session preserves totalTokens AND multi-point series
+      const snap3 = readLumenCortexSessionTelemetry({
+        agentId: "agent-lc-3",
+        sessionId: sid3,
+        cwd: workDir,
+        model: null,
+        pricingMode: "promo",
+        stateRoot,
+        sqlite,
+      });
+      assert.ok(snap3);
+      assert.equal(snap3.totalTokens, 103_000);
+      assert.equal(snap3.cacheReadTokens, 80_000);
+      assert.equal(snap3.outputTokens, 3_000);
+      assert.equal(snap3.thinkingTokens, 1_500);
+      assert.equal(snap3.recentSeries.length, 2);
+
+      // 4. In-flight Step 1 session (0 completed steps, 0 usage) returns null so Paseo fallback can supply live turn timing
+      const emptyDb = openWritable(dbPath);
+      emptyDb
+        .prepare(
+          "INSERT INTO sessions (id, created_at, updated_at, status, provider, model, model_ref, usage_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run("session_inflight_step1", "2026-12-28T12:00:00.000Z", "2026-12-28T12:00:01.000Z", "running", "local", "combo/deepseek-v4.1-flash", "local/deepseek-v4.1-flash", null);
+      emptyDb.prepare("INSERT INTO session_messages VALUES (?, ?, ?, ?, ?)").run("session_inflight_step1", 0, "user", "{}", null);
+      emptyDb.close();
+      assert.equal(
+        readLumenCortexSessionTelemetry({
+          agentId: "agent-lc-inflight",
+          sessionId: "session_inflight_step1",
+          cwd: workDir,
+          model: "local/deepseek-v4.1-flash",
+          pricingMode: "promo",
+          stateRoot,
+          sqlite,
+        }),
+        null,
+      );
+
+      // 5. Legacy in-workspace .lumencortex/lumencortex.db discovery
+      const legacyWorkDir = join(dir, "legacy-workspace");
+      mkdirSync(join(legacyWorkDir, ".lumencortex"), { recursive: true });
+      const legacyDbPath = join(legacyWorkDir, ".lumencortex", "lumencortex.db");
+      const legacyDb = openWritable(legacyDbPath);
+      createLcSchema(legacyDb);
+      legacyDb
+        .prepare(
+          "INSERT INTO sessions (id, created_at, updated_at, status, provider, model, model_ref, usage_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          "session_in_workspace",
+          "2026-12-28T09:00:00.000Z",
+          "2026-12-28T09:00:05.000Z",
+          "completed",
+          "local",
+          "combo/deepseek-v4.1-flash",
+          "local/deepseek-v4.1-flash",
+          JSON.stringify({ promptTokens: 5000, completionTokens: 200, totalTokens: 5200, requests: 1 }),
+        );
+      legacyDb.close();
+      assert.equal(
+        locateLumenCortexDbPath({ cwd: legacyWorkDir, sessionId: "session_in_workspace", stateRoot, sqlite }),
+        legacyDbPath,
+      );
+
+      // 5. End-to-end resolveNonAgySessionTelemetry routes provider=lumencortex to native DB even when lastUsage is null
+      const prevXdg = process.env.XDG_STATE_HOME;
+      const xdgRoot = join(dir, "xdg-state");
+      const xdgWsDir = join(xdgRoot, "lumencortex", "workspaces", wsKey);
+      mkdirSync(xdgWsDir, { recursive: true });
+      const xdgDb = openWritable(join(xdgWsDir, "lumencortex.db"));
+      createLcSchema(xdgDb);
+      xdgDb
+        .prepare(
+          "INSERT INTO sessions (id, created_at, updated_at, status, provider, model, model_ref, usage_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          "session_routed_001",
+          "2026-12-28T08:00:00.000Z",
+          "2026-12-28T08:00:10.000Z",
+          "completed",
+          "local",
+          "combo/deepseek-v4.1-flash",
+          "local/deepseek-v4.1-flash",
+          JSON.stringify({
+            promptTokens: 50_000,
+            completionTokens: 2_000,
+            totalTokens: 52_000,
+            requests: 2,
+            inputUsage: { cacheRead: { tokens: 40_000, known: 2 } },
+            outputUsage: { reasoning: { tokens: 1_000, known: 2 } },
+          }),
+        );
+      xdgDb.close();
+      process.env.XDG_STATE_HOME = xdgRoot;
+      try {
+        const routed = resolveNonAgySessionTelemetry({
+          agentId: "agent-lc-routed",
+          provider: "lumencortex",
+          persistence: {
+            provider: "lumencortex",
+            sessionId: "session_routed_001",
+            nativeHandle: "session_routed_001",
+            metadata: { cwd: workDir, model: "local/deepseek-v4.1-flash", thinkingOptionId: "max" },
+          },
+          model: "local/deepseek-v4.1-flash",
+          effort: "max",
+          lastUsage: null,
+          pricingMode: "promo",
+        });
+        assert.ok(routed);
+        assert.equal(routed.source, "lumencortex");
+        assert.equal(routed.telemetryTier, "standard");
+        assert.equal(routed.totalTokens, 52_000);
+        assert.equal(routed.cacheHitPct, 80);
+      } finally {
+        if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = prevXdg;
+      }
+    } finally {
+      clearLumenCortexCache();
       rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -3,6 +3,7 @@ import type { PricingMode } from "../../shared/pricing";
 import { clearClaudeCache, readClaudeSessionTelemetry } from "./claude";
 import { clearCodexCache, readCodexSessionTelemetry } from "./codex";
 import { clearDevinCache, readDevinSessionTelemetry } from "./devin";
+import { clearLumenCortexCache, readLumenCortexSessionTelemetry } from "./lumencortex";
 import { clearOmpCache, readOmpSessionTelemetry } from "./omp";
 import { clearOpenCodeCache, readOpenCodeSessionTelemetry } from "./opencode";
 import { clearTurnTracker, readPaseoFallbackTelemetry, type PaseoLastUsage } from "./paseo-fallback";
@@ -15,16 +16,17 @@ function extractPersistenceIds(persistence: unknown): {
   nativeHandle: string | null;
   threadId: string | null;
   model: string | null;
+  cwd: string | null;
 } {
   if (!persistence) {
-    return { sessionId: null, nativeHandle: null, threadId: null, model: null };
+    return { sessionId: null, nativeHandle: null, threadId: null, model: null, cwd: null };
   }
   if (typeof persistence === "string") {
     const trimmed = persistence.trim();
-    return { sessionId: trimmed || null, nativeHandle: trimmed || null, threadId: null, model: null };
+    return { sessionId: trimmed || null, nativeHandle: trimmed || null, threadId: null, model: null, cwd: null };
   }
   if (typeof persistence !== "object") {
-    return { sessionId: null, nativeHandle: null, threadId: null, model: null };
+    return { sessionId: null, nativeHandle: null, threadId: null, model: null, cwd: null };
   }
 
   const record = persistence as Record<string, unknown>;
@@ -72,12 +74,17 @@ function extractPersistenceIds(persistence: unknown): {
     rawSessionId;
 
   const rawModel = typeof meta?.model === "string" ? meta.model.trim() : null;
+  const rawCwd =
+    (typeof meta?.cwd === "string" && meta.cwd.trim()) ||
+    (typeof record.cwd === "string" && record.cwd.trim()) ||
+    null;
 
   return {
     sessionId: rawSessionId || null,
     nativeHandle: rawNativeHandle || null,
     threadId: rawThreadId || null,
     model: rawModel || null,
+    cwd: rawCwd || null,
   };
 }
 
@@ -85,6 +92,7 @@ export function resolveNonAgySessionTelemetry(input: {
   agentId: string;
   provider: string;
   persistence: unknown;
+  cwd?: string | null;
   model: string | null;
   effort?: string | null;
   lastUsage: PaseoLastUsage | null;
@@ -94,6 +102,7 @@ export function resolveNonAgySessionTelemetry(input: {
   const norm = input.provider.trim().toLowerCase();
   const ids = extractPersistenceIds(input.persistence);
   const effectiveModel = String(input.model || "").trim() || ids.model || null;
+  const effectiveCwd = String(input.cwd || "").trim() || ids.cwd || null;
 
   let result: SessionTelemetrySnapshot | null = null;
 
@@ -141,6 +150,15 @@ export function resolveNonAgySessionTelemetry(input: {
       effort: input.effort,
       pricingMode: input.pricingMode,
     });
+  } else if (norm === "lumencortex" || norm.startsWith("lumencortex")) {
+    result = readLumenCortexSessionTelemetry({
+      agentId: input.agentId,
+      sessionId: ids.sessionId ?? ids.nativeHandle,
+      cwd: effectiveCwd,
+      model: effectiveModel,
+      effort: input.effort,
+      pricingMode: input.pricingMode,
+    });
   }
 
   if (result) return result;
@@ -162,5 +180,6 @@ export function clearAllAdapterCaches(): void {
   clearCodexCache();
   clearOpenCodeCache();
   clearClaudeCache();
+  clearLumenCortexCache();
   clearTurnTracker();
 }

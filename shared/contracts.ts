@@ -30,6 +30,7 @@ export const TelemetrySourceSchema = z.enum([
   "codex",
   "opencode",
   "claude",
+  "lumencortex",
   "paseo",
 ]);
 export type TelemetrySource = z.infer<typeof TelemetrySourceSchema>;

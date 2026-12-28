@@ -473,10 +473,18 @@ export async function resolveSessionTelemetryBatch(
         continue;
       }
 
+      const snapshotCwd =
+        (typeof (snapshot as unknown as { cwd?: unknown }).cwd === "string"
+          ? ((snapshot as unknown as { cwd: string }).cwd).trim()
+          : "") ||
+        (typeof persistenceMeta?.cwd === "string" ? persistenceMeta.cwd.trim() : "") ||
+        null;
+
       sessions[agentId] = resolveNonAgySessionTelemetry({
         agentId,
         provider,
         persistence: snapshot.persistence,
+        cwd: snapshotCwd,
         model,
         effort: snapshotEffort,
         lastUsage,
