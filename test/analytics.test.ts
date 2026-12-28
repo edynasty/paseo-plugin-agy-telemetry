@@ -3271,6 +3271,21 @@ describe("multi-provider formatters, pricing & adapters", () => {
         "2026-12-28T01:14:22.000Z",
         JSON.stringify({ requested: "max", effective: "max" }),
       );
+      // Auxiliary title-generation envelope with effort=low must NOT overwrite main session effort=max
+      db.prepare(
+        "INSERT INTO request_envelopes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        "rq-agg-title",
+        sid2,
+        "run-agg",
+        0,
+        0,
+        "title",
+        "unknown",
+        "2026-12-28T01:14:23.000Z",
+        "2026-12-28T01:14:24.000Z",
+        JSON.stringify({ requested: "low", effective: "low" }),
+      );
       db.prepare(
         "INSERT INTO runtime_events (id, session_id, run_id, sequence, type, event_json) VALUES (?, ?, ?, ?, ?, ?)",
       ).run(

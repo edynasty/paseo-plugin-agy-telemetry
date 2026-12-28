@@ -541,9 +541,10 @@ function queryLumenCortexParsedSession(
       }>;
       for (const er of envRows) {
         const purpose = String(er.purpose || "main").trim().toLowerCase();
+        const isMainPurpose = !purpose || purpose === "main";
         if (purpose === "compaction") compactionCount += 1;
         const eff = parseEffortJson(er.effort_json);
-        if (eff) {
+        if (eff && isMainPurpose) {
           latestEffort = eff;
           if (typeof er.step === "number" && Number.isFinite(er.step)) {
             effortByStep.set(er.step, eff);
@@ -553,10 +554,10 @@ function queryLumenCortexParsedSession(
         const eMs = parseIsoOrEpochMs(er.updated_at);
         const dur =
           sMs != null && eMs != null && eMs > sMs && eMs - sMs <= 3_600_000 ? eMs - sMs : null;
-        if (dur != null && purpose !== "compaction") envelopeDurationSum += dur;
+        if (dur != null && isMainPurpose) envelopeDurationSum += dur;
         if (er.request_id) {
           envelopeByRequestId.set(er.request_id, {
-            effort: eff,
+            effort: isMainPurpose ? eff : "",
             durationMs: dur,
             purpose,
             step: typeof er.step === "number" ? er.step : null,
@@ -774,10 +775,12 @@ function queryLumenCortexParsedSession(
 
         const env = c.requestId ? envelopeByRequestId.get(c.requestId) : undefined;
         const stepInfo = c.step != null ? stepInfoByStep.get(c.step) : undefined;
-        const effort =
-          env?.effort ||
-          (c.step != null ? effortByStep.get(c.step) : "") ||
-          extractEffortFromModel(c.model);
+        const isMainComplete = !c.purpose || c.purpose === "main";
+        const effort = isMainComplete
+          ? env?.effort ||
+            (c.step != null ? effortByStep.get(c.step) : "") ||
+            extractEffortFromModel(c.model)
+          : "";
         const dur = c.elapsedMs ?? env?.durationMs ?? null;
         const ctxUsed = u.promptTokens > 0 ? u.promptTokens : stepInfo?.promptTokens ?? null;
         const ctxMax = stepInfo?.contextLimit ?? latestContextLimit ?? null;
