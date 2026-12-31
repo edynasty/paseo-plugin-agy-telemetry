@@ -3,7 +3,7 @@
 ## 工作原理
 
 - **原生自动压缩**：使用 AGY 1.5.32 或更高版本时，插件在 Paseo 打开或重新打开 AGY 会话时设置 `AGY_CLI_AUTO_COMPACT_OVERRIDE`。AGY 可在同一轮内自行压缩，不需要额外发送 `/compact`，也不需要挂载全局 AGY Hook。
-- **中途刹车**：挂载可选的 AGY Hook 后，Paseo 可以在步骤之间停下前台回合，并发送带续跑提示词的 `/compact`。旧版 AGY 可用此方式；会话重开前临时调低阈值，也可以由刹车接管。原生模式已覆盖当前阈值时，刹车推迟 32K token 作为兜底。
+- **回合开始与中途刹车**：挂载可选的 AGY Hook 后，Paseo 可以在回合开始前（开启 `turnStartCompact` 时）或步骤之间停下前台回合，并发送带续跑提示词的 `/compact`。旧版 AGY 可用此方式；会话重开前临时调低阈值，也可以由刹车接管。原生模式已覆盖当前阈值时，刹车推迟 32K token 作为兜底。
 - **回合末兜底**：回合正常完成后若仍超过阈值，且 Agent 处于安静空闲状态（无待确认权限或运行中的后台任务）并经最近转录检查点核验后，Paseo 可发送 `/compact`。回合末提示词留空时只压缩，不要求 AGY 继续任务。
 - **与 `agy-telemetry` 自动共存去重**：在 Paseo 的 `plugin-data/paseo-agy-auto-compact` 目录共享配置与 PID 心跳租约，同时安装 `agy-telemetry` 时自动避免重复挂载钩子与重复胶囊。
 

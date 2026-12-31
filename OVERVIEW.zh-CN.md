@@ -4,9 +4,9 @@
 
 插件通过统一控制台界面与输入框底部左右分段胶囊整合四类能力：
 
-- **深度遥测与会话统计**：读取本地 Antigravity CLI 与 Desktop SQLite 数据库及转录日志，提供会话吞吐速度、首字延迟（TTFT）、缓存命中率、路由变体、请求日志、错误明细、子代理吞吐/首字/缓存/耗时统计与历史用量图表；单会话统计同时支持大体积 JSONL 日志流式增量解析及其他主流 Provider 的 Paseo 用量记录。
+- **深度遥测与会话统计**：读取本地 Antigravity CLI 与 Desktop SQLite 数据库及转录日志，提供会话吞吐速度、首字延迟（TTFT）、缓存命中率、路由变体、请求日志、错误明细、子代理吞吐/首字/缓存/耗时统计与历史用量图表；单会话统计同时支持只读解析本地 LumenCortex SQLite 数据库（`$XDG_STATE_HOME/lumencortex/workspaces` 或 `~/.local/state/lumencortex/workspaces`）、大体积 JSONL 日志流式增量解析、全 Provider 缓存新鲜度展示及其他主流 Provider 的 Paseo 用量记录。
 - **多账号路由与额度监控**：使用 Paseo 的 `plugin-data/antigravity-accounts` 目录管理多账号配置，支持从非 AGY Provider 切换时预选与路由 Antigravity 账号，通过本地 `agy` CLI 探测 Gemini 与 Claude/GPT 额度窗口，并在检测到 Google AI Ultra 账号且本地 `omp` 登录同邮箱时自动展示 Oh My Pi 月度额度。
-- **自动上下文压缩**：支持全局默认 384K 与按模型单独设置上下文上限（`modelThresholds`）、AGY 1.5.32+ 原生无缝阈值注入（`AGY_CLI_AUTO_COMPACT_OVERRIDE`）、长任务中途 PreInvocation 刹车压缩续跑，以及受安静空闲与转录检查点保护的单轮结束兜底压缩。
+- **自动上下文压缩**：支持全局默认 384K 与按模型单独设置上下文上限（`modelThresholds`）、AGY 1.5.32+ 原生无缝阈值注入（`AGY_CLI_AUTO_COMPACT_OVERRIDE`）、可选回合开始前自动压缩开关（`turnStartCompact`）、长任务中途 PreInvocation 刹车压缩续跑，以及受安静空闲与转录检查点保护的单轮结束兜底压缩。
 - **自动共存让位**：当同一台 Paseo daemon 同时启用了独立的 `antigravity-accounts`、`paseo-agy-auto-compact` 或 `paseo-session-stats` 插件时，本插件会自动检测并让出重叠的钩子、用量源、后台轮询与重复界面元素，避免冲突与重复展示。
 
 ## 前置条件与使用
