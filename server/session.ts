@@ -288,6 +288,40 @@ export function buildSessionTelemetrySnapshot(
   const recentCandidates = decodeEvents.filter(
     (ev) => ev.tps != null || ev.outputTokens > 0 || ev.cacheHitPct != null,
   );
+  const turnStartFlags = new Array<boolean>(recentCandidates.length).fill(false);
+  const turnEndFlags = new Array<boolean>(recentCandidates.length).fill(false);
+  if (recentCandidates.length > 0) {
+    const sortedUserSteps = [...new Set(db.userInputSteps)].sort((a, b) => a - b);
+    if (sortedUserSteps.length > 0) {
+      let uIdx = 0;
+      for (let i = 0; i < recentCandidates.length; i += 1) {
+        const step = recentCandidates[i].stepIndex;
+        if (step == null) continue;
+        let sawUser = false;
+        while (uIdx < sortedUserSteps.length && sortedUserSteps[uIdx] < step) {
+          sawUser = true;
+          uIdx += 1;
+        }
+        if (sawUser) {
+          turnStartFlags[i] = true;
+          if (i > 0) turnEndFlags[i - 1] = true;
+        }
+      }
+      if (!turnStartFlags.some(Boolean)) {
+        turnStartFlags[0] = true;
+      }
+      if (
+        uIdx < sortedUserSteps.length ||
+        (db.lastStepMeta &&
+          db.lastStepMeta.stepType === 15 &&
+          (db.lastStepMeta.status == null || db.lastStepMeta.status === 3))
+      ) {
+        turnEndFlags[recentCandidates.length - 1] = true;
+      }
+    } else {
+      turnStartFlags[0] = true;
+    }
+  }
   const seriesStartIdx = Math.max(0, recentCandidates.length - MAX_SESSION_CHART_POINTS);
   const windowRows = recentCandidates.slice(seriesStartIdx);
   const recentSeries: SessionChartPoint[] = windowRows.map((ev, index) => ({
@@ -308,6 +342,8 @@ export function buildSessionTelemetrySnapshot(
     variantSwitched: ev.variantSwitched,
     effort: ev.effort,
     compacted: ev.compacted,
+    turnStart: turnStartFlags[seriesStartIdx + index] ?? false,
+    turnEnd: turnEndFlags[seriesStartIdx + index] ?? false,
   }));
 
   const lastPoint = recentSeries[recentSeries.length - 1] ?? null;

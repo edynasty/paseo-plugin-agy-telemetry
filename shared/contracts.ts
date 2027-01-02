@@ -113,6 +113,8 @@ export const SessionChartPointSchema = z.object({
   variantSwitched: z.boolean(),
   effort: z.string().default(""),
   compacted: z.boolean().default(false),
+  turnStart: z.boolean().default(false),
+  turnEnd: z.boolean().default(false),
 });
 export type SessionChartPoint = z.infer<typeof SessionChartPointSchema>;
 

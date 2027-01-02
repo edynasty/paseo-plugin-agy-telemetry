@@ -68,6 +68,7 @@ function queryOpenCodeParsedSession(
 
     let turnCount = 0;
     let lastUserVariant = "";
+    let pendingTurnStart = false;
     const generations: NormalizedGeneration[] = [];
 
     for (const row of msgRows) {
@@ -82,6 +83,10 @@ function queryOpenCodeParsedSession(
       if (role === "user") {
         turnCount += 1;
         lastUserVariant = normalizeEffort(typeof d.variant === "string" ? d.variant : "");
+        pendingTurnStart = true;
+        if (generations.length > 0) {
+          generations[generations.length - 1].turnEnd = true;
+        }
         continue;
       }
       if (role !== "assistant") continue;
@@ -130,12 +135,19 @@ function queryOpenCodeParsedSession(
             ? String((d.error as Record<string, unknown>).message || "error")
             : "";
 
+      const turnStart = pendingTurnStart || generations.length === 0;
+      pendingTurnStart = false;
+      const finish = typeof d.finish === "string" ? d.finish.trim().toLowerCase() : "";
+      const turnEnd = finish === "stop" || finish === "end_turn";
+
       generations.push({
         id: row.id,
         timestampMs: endMs ?? startMs,
         requestedModel: modelId,
         responseModel: modelId,
         effort,
+        turnStart,
+        turnEnd,
         inputTokens: inputRaw + cacheWrite,
         cacheReadTokens: cacheRead,
         outputTokens,

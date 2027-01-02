@@ -5,6 +5,8 @@ export interface DualCurveWebPoint {
   tps: number | null;
   cacheHitPct: number | null;
   compacted?: boolean;
+  turnStart?: boolean;
+  turnEnd?: boolean;
 }
 
 interface ChartPointXY {
@@ -54,6 +56,8 @@ export function WebThroughputCacheChart(props: {
   speedColor: string;
   cacheColor: string;
   compactionColor?: string;
+  userTurnColor?: string;
+  turnEndColor?: string;
   mutedColor: string;
   width?: number;
   height?: number;
@@ -71,6 +75,8 @@ export function WebThroughputCacheChart(props: {
     speedColor,
     cacheColor,
     compactionColor = "#f59e0b",
+    userTurnColor = "#06b6d4",
+    turnEndColor = "#ec4899",
     mutedColor,
     width = 280,
     height = 84,
@@ -150,6 +156,20 @@ export function WebThroughputCacheChart(props: {
     onPan(dx > 0 ? 1 : -1);
   };
 
+  const markedGuides = points
+    .map((p, idx) => {
+      if (p.compacted) return { idx, color: compactionColor, baseOpacity: 0.38, selOpacity: 0.68 };
+      if (p.turnStart) return { idx, color: userTurnColor, baseOpacity: 0.24, selOpacity: 0.54 };
+      if (p.turnEnd) return { idx, color: turnEndColor, baseOpacity: 0.24, selOpacity: 0.54 };
+      return null;
+    })
+    .filter((item): item is { idx: number; color: string; baseOpacity: number; selOpacity: number } => item != null);
+  const turnStartIndices = points
+    .map((p, idx) => (p.turnStart ? idx : -1))
+    .filter((idx) => idx >= 0);
+  const turnEndIndices = points
+    .map((p, idx) => (p.turnEnd ? idx : -1))
+    .filter((idx) => idx >= 0);
   const compactedIndices = points
     .map((p, idx) => (p.compacted ? idx : -1))
     .filter((idx) => idx >= 0);
@@ -187,15 +207,15 @@ export function WebThroughputCacheChart(props: {
         })
       : null,
     areaPath ? el("path", { d: areaPath, fill: `url(#${gradId})` }) : null,
-    ...compactedIndices.map((idx) =>
+    ...markedGuides.map(({ idx, color, baseOpacity, selOpacity }) =>
       el("line", {
-        key: `compact-line-${idx}`,
+        key: `marker-line-${idx}`,
         x1: xOf(idx),
-        y1: padT - 2,
+        y1: padT - 3,
         x2: xOf(idx),
-        y2: padT + plotH,
-        stroke: compactionColor,
-        strokeOpacity: selectedIndex === idx ? "0.65" : "0.35",
+        y2: padT + plotH + 2,
+        stroke: color,
+        strokeOpacity: String(selectedIndex === idx ? selOpacity : baseOpacity),
         strokeWidth: "1",
         strokeDasharray: "2 2",
       }),
@@ -232,24 +252,70 @@ export function WebThroughputCacheChart(props: {
           strokeDasharray: "2 3",
         })
       : null,
-    ...compactedIndices.map((idx) => {
+    ...turnStartIndices.map((idx) => {
       const isSel = selectedIndex === idx;
       const cx = xOf(idx);
-      const cy = padT + plotH;
+      const cy = padT - 5;
+      return el(
+        "g",
+        { key: `turn-start-dot-${idx}` },
+        el("circle", {
+          cx,
+          cy,
+          r: isSel ? "4.8" : "4.0",
+          fill: userTurnColor,
+          fillOpacity: isSel ? "0.34" : "0.22",
+        }),
+        el("circle", {
+          cx,
+          cy,
+          r: isSel ? "2.8" : "2.3",
+          fill: userTurnColor,
+        }),
+      );
+    }),
+    ...turnEndIndices.map((idx) => {
+      const isSel = selectedIndex === idx;
+      const hasCompactHere = Boolean(points[idx]?.compacted);
+      const cx = xOf(idx) + (hasCompactHere ? 3.2 : 0);
+      const cy = padT + plotH + 3;
+      return el(
+        "g",
+        { key: `turn-end-dot-${idx}` },
+        el("circle", {
+          cx,
+          cy,
+          r: isSel ? "4.8" : "4.0",
+          fill: turnEndColor,
+          fillOpacity: isSel ? "0.34" : "0.22",
+        }),
+        el("circle", {
+          cx,
+          cy,
+          r: isSel ? "2.8" : "2.3",
+          fill: turnEndColor,
+        }),
+      );
+    }),
+    ...compactedIndices.map((idx) => {
+      const isSel = selectedIndex === idx;
+      const hasTurnEndHere = Boolean(points[idx]?.turnEnd);
+      const cx = xOf(idx) - (hasTurnEndHere ? 3.2 : 0);
+      const cy = padT + plotH + 3;
       return el(
         "g",
         { key: `compact-dot-${idx}` },
         el("circle", {
           cx,
           cy,
-          r: isSel ? "5.4" : "4.6",
+          r: isSel ? "5.2" : "4.4",
           fill: compactionColor,
           fillOpacity: isSel ? "0.35" : "0.24",
         }),
         el("circle", {
           cx,
           cy,
-          r: isSel ? "3.2" : "2.7",
+          r: isSel ? "3.1" : "2.6",
           fill: compactionColor,
         }),
       );

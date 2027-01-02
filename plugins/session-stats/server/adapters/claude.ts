@@ -19,6 +19,8 @@ interface ClaudeIncrementalState {
   toolCount: number;
   compactionCount: number;
   pendingCompacted: boolean;
+  pendingTurnStart: boolean;
+  lastAssistantKey: string | null;
   currentModel: string;
   lastTriggerMs: number | null;
   lineSeq: number;
@@ -120,6 +122,8 @@ function parseClaudeSessionFile(filePath: string, fallbackModel: string): Claude
       toolCount: 0,
       compactionCount: 0,
       pendingCompacted: false,
+      pendingTurnStart: false,
+      lastAssistantKey: null,
       currentModel: "",
       lastTriggerMs: null,
       lineSeq: 0,
@@ -154,6 +158,11 @@ function parseClaudeSessionFile(filePath: string, fallbackModel: string): Claude
         state.stepCount += 1;
         if (!isToolResultOnlyUserMessage(msg)) {
           state.turnCount += 1;
+          state.pendingTurnStart = true;
+          if (state.lastAssistantKey) {
+            const prev = state.assistants.get(state.lastAssistantKey);
+            if (prev) prev.gen.turnEnd = true;
+          }
         }
         if (ts != null) state.lastTriggerMs = ts;
         return;
@@ -200,6 +209,20 @@ function parseClaudeSessionFile(filePath: string, fallbackModel: string): Claude
       if (!existing && state.pendingCompacted) {
         state.pendingCompacted = false;
       }
+      const turnStart = existing
+        ? Boolean(existing.gen.turnStart)
+        : state.pendingTurnStart || state.assistants.size === 0;
+      if (!existing && state.pendingTurnStart) {
+        state.pendingTurnStart = false;
+      }
+      const hasToolUse = content.some(
+        (block) => block && typeof block === "object" && (block as Record<string, unknown>).type === "tool_use",
+      );
+      const stopReason = typeof msg.stop_reason === "string" ? msg.stop_reason.trim() : "";
+      const isTurnEnd =
+        stopReason === "end_turn" ||
+        (Boolean(stopReason) && stopReason !== "tool_use" && !hasToolUse);
+      const turnEnd = isTurnEnd || Boolean(existing?.gen.turnEnd);
 
       if (!existing || score >= existing.score) {
         state.assistants.set(msgKey, {
@@ -217,12 +240,16 @@ function parseClaudeSessionFile(filePath: string, fallbackModel: string): Claude
             outputTokens: output,
             status: entry.isApiErrorMessage ? "error" : "success",
             compacted,
+            turnStart,
+            turnEnd,
           },
         });
       } else {
         existing.lastTs = lastTs;
         existing.gen.timestampMs = lastTs ?? existing.firstTs;
+        if (turnEnd) existing.gen.turnEnd = true;
       }
+      state.lastAssistantKey = msgKey;
 
       if (lastTs != null) state.lastTriggerMs = lastTs;
     },

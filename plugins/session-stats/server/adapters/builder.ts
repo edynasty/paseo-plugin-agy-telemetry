@@ -48,6 +48,8 @@ export interface NormalizedGeneration {
   contextMaxTokens?: number | null;
   effort?: string;
   compacted?: boolean;
+  turnStart?: boolean;
+  turnEnd?: boolean;
 }
 
 export interface ProviderSessionData {
@@ -613,12 +615,29 @@ export function buildProviderTelemetrySnapshot(data: ProviderSessionData): Sessi
     peakFromRows ??
     (nativeTpsPool.length > 0 ? Math.max(...nativeTpsPool) : null);
 
-  const recentCandidates = syntheticRows.filter(
-    (ev) => ev.tps != null || ev.outputTokens > 0 || ev.cacheHitPct != null,
-  );
+  const recentCandidates: Array<{ ev: RequestEventRow; turnStart: boolean; turnEnd: boolean }> = [];
+  let carriedTurnStart = false;
+  for (let i = 0; i < syntheticRows.length; i += 1) {
+    const ev = syntheticRows[i];
+    const gen = data.generations[i];
+    const kept = ev.tps != null || ev.outputTokens > 0 || ev.cacheHitPct != null;
+    if (kept) {
+      recentCandidates.push({
+        ev,
+        turnStart: Boolean(gen?.turnStart) || carriedTurnStart,
+        turnEnd: Boolean(gen?.turnEnd),
+      });
+      carriedTurnStart = false;
+    } else {
+      if (gen?.turnStart) carriedTurnStart = true;
+      if (gen?.turnEnd && recentCandidates.length > 0) {
+        recentCandidates[recentCandidates.length - 1].turnEnd = true;
+      }
+    }
+  }
   const seriesStartIdx = Math.max(0, recentCandidates.length - MAX_SESSION_CHART_POINTS);
   const windowRows = recentCandidates.slice(seriesStartIdx);
-  const recentSeries: SessionChartPoint[] = windowRows.map((ev, index) => ({
+  const recentSeries: SessionChartPoint[] = windowRows.map(({ ev, turnStart, turnEnd }, index) => ({
     idx: seriesStartIdx + index,
     timestampMs: ev.timestampMs,
     tps: ev.tps,
@@ -636,6 +655,8 @@ export function buildProviderTelemetrySnapshot(data: ProviderSessionData): Sessi
     variantSwitched: ev.variantSwitched,
     effort: ev.effort,
     compacted: ev.compacted,
+    turnStart,
+    turnEnd,
   }));
 
   const lastGen = data.generations[data.generations.length - 1] ?? null;

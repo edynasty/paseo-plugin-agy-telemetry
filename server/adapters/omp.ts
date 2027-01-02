@@ -22,6 +22,7 @@ interface OmpIncrementalState {
   toolCount: number;
   compactionCount: number;
   pendingCompacted: boolean;
+  pendingTurnStart: boolean;
   currentModel: string;
   currentEffort: string;
   lastTriggerMs: number | null;
@@ -108,6 +109,7 @@ function parseOmpSessionFile(filePath: string, fallbackModel: string): OmpIncrem
       toolCount: 0,
       compactionCount: 0,
       pendingCompacted: false,
+      pendingTurnStart: false,
       currentModel: "",
       currentEffort: "",
       lastTriggerMs: null,
@@ -180,6 +182,10 @@ function parseOmpSessionFile(filePath: string, fallbackModel: string): OmpIncrem
 
       if (role === "user") {
         state.turnCount += 1;
+        state.pendingTurnStart = true;
+        if (state.generations.length > 0) {
+          state.generations[state.generations.length - 1].turnEnd = true;
+        }
         state.lastTriggerMs = msgTs;
         state.lastAssistantEndMs = null;
         return;
@@ -241,6 +247,10 @@ function parseOmpSessionFile(filePath: string, fallbackModel: string): OmpIncrem
 
       const compacted = state.pendingCompacted;
       state.pendingCompacted = false;
+      const turnStart = state.pendingTurnStart || state.generations.length === 0;
+      state.pendingTurnStart = false;
+      const normStop = stopReason.trim().toLowerCase();
+      const turnEnd = normStop === "stop" || normStop === "end_turn" || normStop === "length";
 
       state.generations.push({
         id: String(entry.id || msg.id || `omp-${state.generations.length}`),
@@ -249,6 +259,8 @@ function parseOmpSessionFile(filePath: string, fallbackModel: string): OmpIncrem
         responseModel: modelName,
         effort: state.currentEffort || extractEffortFromModel(modelName, state.currentModel),
         compacted,
+        turnStart,
+        turnEnd,
         inputTokens: input + cacheWrite,
         cacheReadTokens: cacheRead,
         outputTokens: output,

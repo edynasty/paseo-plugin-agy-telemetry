@@ -24,6 +24,8 @@ interface CodexIncrementalState {
   compactionCount: number;
   pendingCompactedUsage: boolean;
   pendingCompactedFallback: boolean;
+  pendingTurnStartUsage: boolean;
+  pendingTurnStartFallback: boolean;
   currentModel: string;
   currentEffort: string;
   modelContextWindow: number | null;
@@ -99,6 +101,8 @@ function parseCodexSessionFile(filePath: string, fallbackModel: string): CodexIn
       compactionCount: 0,
       pendingCompactedUsage: false,
       pendingCompactedFallback: false,
+      pendingTurnStartUsage: false,
+      pendingTurnStartFallback: false,
       currentModel: "",
       currentEffort: "",
       modelContextWindow: null,
@@ -169,8 +173,16 @@ function parseCodexSessionFile(filePath: string, fallbackModel: string): CodexIn
             state.toolCallStarts.delete(callId);
           }
           if (ts != null) state.lastTriggerMs = ts;
-        } else if (pType === "message" && payload.role === "user" && ts != null) {
-          state.lastTriggerMs = ts;
+        } else if (pType === "message" && payload.role === "user") {
+          if (state.usageRecordGens.length > 0) {
+            state.usageRecordGens[state.usageRecordGens.length - 1].turnEnd = true;
+          }
+          if (state.tokenCountFallbackGens.length > 0) {
+            state.tokenCountFallbackGens[state.tokenCountFallbackGens.length - 1].turnEnd = true;
+          }
+          state.pendingTurnStartUsage = true;
+          state.pendingTurnStartFallback = true;
+          if (ts != null) state.lastTriggerMs = ts;
         }
         return;
       }
@@ -179,13 +191,38 @@ function parseCodexSessionFile(filePath: string, fallbackModel: string): CodexIn
         const pType = String(payload.type || "");
         if (pType === "task_started") {
           state.taskTurnCount += 1;
+          if (state.usageRecordGens.length > 0) {
+            state.usageRecordGens[state.usageRecordGens.length - 1].turnEnd = true;
+          }
+          if (state.tokenCountFallbackGens.length > 0) {
+            state.tokenCountFallbackGens[state.tokenCountFallbackGens.length - 1].turnEnd = true;
+          }
+          state.pendingTurnStartUsage = true;
+          state.pendingTurnStartFallback = true;
           if (ts != null) state.lastTriggerMs = ts;
           return;
         }
         if (pType === "user_message") {
           state.userMsgTurnCount += 1;
           state.stepCount += 1;
+          if (state.usageRecordGens.length > 0) {
+            state.usageRecordGens[state.usageRecordGens.length - 1].turnEnd = true;
+          }
+          if (state.tokenCountFallbackGens.length > 0) {
+            state.tokenCountFallbackGens[state.tokenCountFallbackGens.length - 1].turnEnd = true;
+          }
+          state.pendingTurnStartUsage = true;
+          state.pendingTurnStartFallback = true;
           if (ts != null) state.lastTriggerMs = ts;
+          return;
+        }
+        if (pType === "task_complete" || pType === "turn_aborted") {
+          if (state.usageRecordGens.length > 0) {
+            state.usageRecordGens[state.usageRecordGens.length - 1].turnEnd = true;
+          }
+          if (state.tokenCountFallbackGens.length > 0) {
+            state.tokenCountFallbackGens[state.tokenCountFallbackGens.length - 1].turnEnd = true;
+          }
           return;
         }
         if (pType === "token_count") {
@@ -223,6 +260,8 @@ function parseCodexSessionFile(filePath: string, fallbackModel: string): CodexIn
 
           const compacted = state.pendingCompactedFallback;
           state.pendingCompactedFallback = false;
+          const turnStart = state.pendingTurnStartFallback || state.tokenCountFallbackGens.length === 0;
+          state.pendingTurnStartFallback = false;
 
           state.tokenCountFallbackGens.push({
             id: `tc-${state.tokenCountFallbackGens.length}`,
@@ -231,6 +270,8 @@ function parseCodexSessionFile(filePath: string, fallbackModel: string): CodexIn
             responseModel: state.currentModel || fallbackModel || "Unknown",
             effort: state.currentEffort,
             compacted,
+            turnStart,
+            turnEnd: false,
             inputTokens: Math.max(0, rawIn - cacheRead) + cacheWrite,
             cacheReadTokens: cacheRead,
             outputTokens: output,
@@ -275,6 +316,8 @@ function parseCodexSessionFile(filePath: string, fallbackModel: string): CodexIn
 
         const compacted = state.pendingCompactedUsage;
         state.pendingCompactedUsage = false;
+        const turnStart = state.pendingTurnStartUsage || state.usageRecordGens.length === 0;
+        state.pendingTurnStartUsage = false;
 
         state.usageRecordGens.push({
           id: respId || `tur-${state.usageRecordGens.length}`,
@@ -283,6 +326,8 @@ function parseCodexSessionFile(filePath: string, fallbackModel: string): CodexIn
           responseModel: recModel,
           effort: state.currentEffort,
           compacted,
+          turnStart,
+          turnEnd: false,
           inputTokens: Math.max(0, rawIn - cacheRead) + cacheWrite,
           cacheReadTokens: cacheRead,
           outputTokens: output,

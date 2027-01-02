@@ -62,6 +62,8 @@ export function ThroughputCacheChart({
   const speedColor = "#3b82f6";
   const cacheColor = "#84cc16";
   const compactionColor = "#f59e0b";
+  const userTurnColor = "#06b6d4";
+  const turnEndColor = "#ec4899";
 
   if (Platform.OS === "web") {
     return (
@@ -78,6 +80,8 @@ export function ThroughputCacheChart({
           speedColor={speedColor}
           cacheColor={cacheColor}
           compactionColor={compactionColor}
+          userTurnColor={userTurnColor}
+          turnEndColor={turnEndColor}
           mutedColor={theme.colors.foregroundMuted}
           width={nativeWidth > 0 ? nativeWidth : 280}
           height={height}
@@ -154,35 +158,73 @@ export function ThroughputCacheChart({
           </View>
         );
       })}
-      {points.map((p, i) =>
-        p.compacted ? (
-          <View key={`compact-${i}`} pointerEvents="none" style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}>
+      {points.map((p, i) => {
+        if (!p.compacted && !p.turnStart && !p.turnEnd) return null;
+        const guideColor = p.compacted ? compactionColor : p.turnStart ? userTurnColor : turnEndColor;
+        const guideAlpha = p.compacted
+          ? selectedIndex === i
+            ? 0.68
+            : 0.38
+          : selectedIndex === i
+            ? 0.54
+            : 0.24;
+        const bothBottom = Boolean(p.compacted && p.turnEnd);
+        return (
+          <View key={`markers-${i}`} pointerEvents="none" style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}>
             <View
               style={{
                 position: "absolute",
                 left: xOf(i),
-                top: padY - 2,
-                height: h + 2,
+                top: padY - 3,
+                height: h + 5,
                 width: 1,
                 borderLeftWidth: 1,
                 borderStyle: "dashed",
-                borderColor: withAlpha(compactionColor, selectedIndex === i ? 0.65 : 0.35),
+                borderColor: withAlpha(guideColor, guideAlpha),
               }}
             />
-            <View
-              style={{
-                position: "absolute",
-                left: xOf(i) - 3,
-                top: padY + h - 3,
-                width: 6,
-                height: 6,
-                borderRadius: 3,
-                backgroundColor: compactionColor,
-              }}
-            />
+            {p.turnStart ? (
+              <View
+                style={{
+                  position: "absolute",
+                  left: xOf(i) - 2.5,
+                  top: padY - 7.5,
+                  width: 5,
+                  height: 5,
+                  borderRadius: 2.5,
+                  backgroundColor: userTurnColor,
+                }}
+              />
+            ) : null}
+            {p.turnEnd ? (
+              <View
+                style={{
+                  position: "absolute",
+                  left: xOf(i) + (bothBottom ? 3.2 : 0) - 2.5,
+                  top: padY + h + 0.5,
+                  width: 5,
+                  height: 5,
+                  borderRadius: 2.5,
+                  backgroundColor: turnEndColor,
+                }}
+              />
+            ) : null}
+            {p.compacted ? (
+              <View
+                style={{
+                  position: "absolute",
+                  left: xOf(i) - (bothBottom ? 3.2 : 0) - 3,
+                  top: padY + h,
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: compactionColor,
+                }}
+              />
+            ) : null}
           </View>
-        ) : null,
-      )}
+        );
+      })}
       {selectedIndex != null && activeIdx >= 0 ? (
         <View
           style={{

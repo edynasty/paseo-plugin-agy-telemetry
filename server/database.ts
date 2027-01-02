@@ -163,6 +163,8 @@ export interface ParsedConversationDb {
   generations: DecodedGeneration[];
   times: Map<number, StepTiming>;
   stepCount: number;
+  userInputSteps: number[];
+  lastStepMeta: { idx: number; stepType: number | null; status: number | null } | null;
   checkpointSteps: number[];
   latestCheckpoint: { stepIndex: number; summaryTokens: number; timestampMs: number | null } | null;
   checkpointRequests: CheckpointRequest[];
@@ -863,6 +865,8 @@ export function parseOpenConversationDatabase(
   };
 
   const times = new Map<number, StepTiming>();
+  const userInputSteps: number[] = [];
+  let lastStepMeta: { idx: number; stepType: number | null; status: number | null } | null = null;
   const checkpointSteps: number[] = [];
   const checkpointRequests: CheckpointRequest[] = [];
   const checkpointRows: Array<{
@@ -911,6 +915,14 @@ export function parseOpenConversationDatabase(
       } catch {
         /* ignore malformed step metadata */
       }
+      if (hasStepType && row.step_type === 14) {
+        userInputSteps.push(row.idx);
+      }
+      lastStepMeta = {
+        idx: row.idx,
+        stepType: hasStepType ? (row.step_type ?? null) : null,
+        status: hasStatus ? (row.status ?? null) : null,
+      };
       if (hasStepType && row.step_type === 23) {
         checkpointRows.push({
           idx: row.idx,
@@ -1209,6 +1221,8 @@ export function parseOpenConversationDatabase(
       generations,
       times,
       stepCount,
+      userInputSteps,
+      lastStepMeta,
       checkpointSteps,
       latestCheckpoint,
       checkpointRequests,
@@ -1225,6 +1239,8 @@ export function parseOpenConversationDatabase(
       generations,
       times,
       stepCount,
+      userInputSteps,
+      lastStepMeta,
       checkpointSteps,
       latestCheckpoint,
       checkpointRequests,

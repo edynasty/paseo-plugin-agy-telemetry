@@ -37,6 +37,8 @@ interface ParsedLumenCortexUsage {
 
 interface ParsedCompleteEvent {
   id: string;
+  rowid: number;
+  runId: string;
   sequence: number;
   atMs: number | null;
   step: number | null;
@@ -467,10 +469,10 @@ function queryLumenCortexParsedSession(
       /* ignore missing table */
     }
 
-    // 2. Per-step contextBudget & promptTokens from agent_steps
+    // 2. Per-step contextBudget, promptTokens & finishReason from agent_steps
     const stepInfoByStep = new Map<
       number,
-      { promptTokens: number | null; contextLimit: number | null; model: string; toolCalls: number }
+      { promptTokens: number | null; contextLimit: number | null; model: string; toolCalls: number; finishReason: string }
     >();
     let agentStepCount = 0;
     let totalStepToolCalls = 0;
@@ -499,6 +501,7 @@ function queryLumenCortexParsedSession(
           const ctxLimit = toPositiveNumber(budget?.contextLimit);
           const m = String(d.modelRef || "").trim() || String(d.model || "").trim() || "";
           const tc = Array.isArray(d.toolCalls) ? d.toolCalls.length : 0;
+          const finishReason = typeof d.finishReason === "string" ? d.finishReason.trim().toLowerCase() : "";
           totalStepToolCalls += tc;
           if (m) rememberModel(m);
           if (pt != null) latestStepPromptTokens = pt;
@@ -508,6 +511,7 @@ function queryLumenCortexParsedSession(
             contextLimit: ctxLimit,
             model: m,
             toolCalls: tc,
+            finishReason,
           });
         } catch {
           /* ignore malformed step row */
@@ -522,6 +526,8 @@ function queryLumenCortexParsedSession(
       requestId: string | null;
       step: number | null;
       atMs: number | null;
+      rowid: number | null;
+      runId: string;
       sequence: number | null;
     }
     const envelopeByRequestId = new Map<
@@ -558,6 +564,8 @@ function queryLumenCortexParsedSession(
             requestId: er.request_id || null,
             step: typeof er.step === "number" && Number.isFinite(er.step) ? er.step : null,
             atMs: eMs ?? sMs,
+            rowid: null,
+            runId: "",
             sequence: null,
           };
           compactionAnchors.push(anchor);
@@ -586,10 +594,14 @@ function queryLumenCortexParsedSession(
       /* ignore missing table */
     }
 
-    // 4. Runtime events (llm.complete, tool.start, tool.end, budget.spend, run.started, provider.retry)
+    // 4. Runtime events (ordered by rowid because sequence resets per run_id)
     const completes: ParsedCompleteEvent[] = [];
     const toolStartByKey = new Map<string, number>();
     const toolIntervals: Array<[number, number]> = [];
+    const runStartAnchors: Array<{ rowid: number; atMs: number | null; runId: string }> = [];
+    const runEndAnchors: Array<{ rowid: number; atMs: number | null; runId: string }> = [];
+    const endedRunIds = new Set<string>();
+    const sessionCompleteSteps = new Set<number>();
     let toolStartCount = 0;
     let toolEndCount = 0;
     let runStartedCount = 0;
@@ -600,11 +612,22 @@ function queryLumenCortexParsedSession(
     const seenCompactionIds = new Set<string>();
 
     try {
-      const evRows = db
-        .prepare(
-          "SELECT sequence, type, event_json FROM runtime_events WHERE session_id = ? AND type IN ('llm.complete', 'tool.start', 'tool.end', 'budget.spend', 'run.started', 'provider.retry', 'provider.failover') ORDER BY sequence ASC",
-        )
-        .all(sessionId) as Array<{ sequence: number; type: string; event_json: string }>;
+      const eventTypesClause =
+        "('llm.complete', 'tool.start', 'tool.end', 'budget.spend', 'run.started', 'run.stopped', 'session.complete', 'session.interrupted', 'session.message', 'provider.retry', 'provider.failover')";
+      let evRows: Array<{ rowid: number; run_id?: string | null; sequence: number; type: string; event_json: string }>;
+      try {
+        evRows = db
+          .prepare(
+            `SELECT rowid, run_id, sequence, type, event_json FROM runtime_events WHERE session_id = ? AND type IN ${eventTypesClause} ORDER BY rowid ASC`,
+          )
+          .all(sessionId) as typeof evRows;
+      } catch {
+        evRows = db
+          .prepare(
+            `SELECT rowid, sequence, type, event_json FROM runtime_events WHERE session_id = ? AND type IN ${eventTypesClause} ORDER BY rowid ASC`,
+          )
+          .all(sessionId) as typeof evRows;
+      }
 
       for (const er of evRows) {
         let parsed: Record<string, unknown>;
@@ -621,6 +644,9 @@ function queryLumenCortexParsedSession(
           parsed.data && typeof parsed.data === "object"
             ? (parsed.data as Record<string, unknown>)
             : {};
+        const runId =
+          String(er.run_id || "").trim() ||
+          (typeof parsed.runId === "string" ? parsed.runId.trim() : "");
 
         if (er.type === "llm.complete") {
           const stepNum = typeof data.step === "number" && Number.isFinite(data.step) ? data.step : null;
@@ -632,6 +658,8 @@ function queryLumenCortexParsedSession(
           if (purpose === "compaction") {
             const existingAnchor = reqId ? compactionAnchorByReqId.get(reqId) : undefined;
             if (existingAnchor) {
+              existingAnchor.rowid = er.rowid;
+              existingAnchor.runId = runId;
               existingAnchor.sequence = er.sequence;
               if (atMs != null) existingAnchor.atMs = atMs;
               if (stepNum != null) existingAnchor.step = stepNum;
@@ -646,6 +674,8 @@ function queryLumenCortexParsedSession(
                 requestId: reqId,
                 step: stepNum,
                 atMs,
+                rowid: er.rowid,
+                runId,
                 sequence: er.sequence,
               };
               compactionAnchors.push(anchor);
@@ -668,7 +698,9 @@ function queryLumenCortexParsedSession(
               : null;
 
           completes.push({
-            id: reqId || (typeof parsed.id === "string" && parsed.id) || `lc-seq-${er.sequence}`,
+            id: reqId || (typeof parsed.id === "string" && parsed.id) || `lc-row-${er.rowid}`,
+            rowid: er.rowid,
+            runId,
             sequence: er.sequence,
             atMs,
             step: stepNum,
@@ -706,6 +738,21 @@ function queryLumenCortexParsedSession(
           }
         } else if (er.type === "run.started") {
           runStartedCount += 1;
+          runStartAnchors.push({ rowid: er.rowid, atMs, runId });
+        } else if (er.type === "session.message") {
+          if (String(data.role || "").trim().toLowerCase() === "user") {
+            runStartAnchors.push({ rowid: er.rowid, atMs, runId });
+          }
+        } else if (
+          er.type === "run.stopped" ||
+          er.type === "session.complete" ||
+          er.type === "session.interrupted"
+        ) {
+          if (runId) endedRunIds.add(runId);
+          runEndAnchors.push({ rowid: er.rowid, atMs, runId });
+          if (er.type === "session.complete" && typeof data.step === "number" && Number.isFinite(data.step)) {
+            sessionCompleteSteps.add(data.step);
+          }
         } else if (er.type === "provider.retry" || er.type === "provider.failover") {
           retryCount += 1;
         } else if (er.type === "budget.spend") {
@@ -720,6 +767,12 @@ function queryLumenCortexParsedSession(
     } catch {
       /* ignore missing table */
     }
+
+    completes.sort((a, b) => {
+      if (a.atMs != null && b.atMs != null && a.atMs !== b.atMs) return a.atMs - b.atMs;
+      if (a.step != null && b.step != null && a.step !== b.step) return a.step - b.step;
+      return a.rowid - b.rowid;
+    });
 
     // 5. Subagents from session_relations + child_run_spend
     let subagents: SessionSubagentSummary | null = null;
@@ -797,6 +850,10 @@ function queryLumenCortexParsedSession(
     let aggregateRequestsOverride: number | null = null;
     let aggregateErrorCountOverride: number | null = null;
 
+    const endedSessionStatus = ["completed", "idle", "interrupted", "stopped"].includes(
+      String(sessionRow.status || "").trim().toLowerCase(),
+    );
+
     if (withUsage.length > 0) {
       let meteredIn = 0;
       let meteredCacheRead = 0;
@@ -806,17 +863,32 @@ function queryLumenCortexParsedSession(
       const inlineCompactionReqIds = new Set(
         withUsage.filter((c) => c.purpose === "compaction" && c.requestId).map((c) => c.requestId!),
       );
-      const inlineCompactionSeqs = new Set(
-        withUsage.filter((c) => c.purpose === "compaction").map((c) => c.sequence),
+      const inlineCompactionRowIds = new Set(
+        withUsage.filter((c) => c.purpose === "compaction").map((c) => c.rowid),
       );
       const pendingCompactionAnchors = compactionAnchors.filter(
         (a) =>
           !(a.requestId && inlineCompactionReqIds.has(a.requestId)) &&
-          !(a.sequence != null && inlineCompactionSeqs.has(a.sequence)),
+          !(a.rowid != null && inlineCompactionRowIds.has(a.rowid)),
       );
       const consumedAnchorIdx = new Set<number>();
 
-      const perStepGens: NormalizedGeneration[] = withUsage.map((c) => {
+      const hasRunStartBetween = (prev: ParsedCompleteEvent, cur: ParsedCompleteEvent): boolean => {
+        if (cur.runId && prev.runId && cur.runId !== prev.runId) return true;
+        return runStartAnchors.some((a) => {
+          if (a.atMs != null && prev.atMs != null && cur.atMs != null) {
+            return a.atMs > prev.atMs && a.atMs <= cur.atMs;
+          }
+          return a.rowid > prev.rowid && a.rowid < cur.rowid;
+        });
+      };
+
+      const turnStartByIndex = withUsage.map((c, idx) => {
+        if (idx === 0) return true;
+        return hasRunStartBetween(withUsage[idx - 1], c);
+      });
+
+      const perStepGens: NormalizedGeneration[] = withUsage.map((c, idx) => {
         const u = c.usage!;
         meteredIn += u.inputTokens;
         meteredCacheRead += u.cacheReadTokens;
@@ -841,15 +913,36 @@ function queryLumenCortexParsedSession(
             if (consumedAnchorIdx.has(ai)) continue;
             const a = pendingCompactionAnchors[ai];
             const matches =
-              (a.sequence != null && a.sequence < c.sequence) ||
-              (a.atMs != null && c.atMs != null && a.atMs <= c.atMs) ||
-              (a.atMs == null && a.step != null && c.step != null && a.step <= c.step);
+              a.atMs != null && c.atMs != null
+                ? a.atMs <= c.atMs
+                : a.runId && c.runId && a.runId === c.runId && a.sequence != null
+                  ? a.sequence < c.sequence
+                  : a.rowid != null
+                    ? a.rowid < c.rowid
+                    : a.step != null && c.step != null
+                      ? a.step <= c.step
+                      : false;
             if (matches) {
               compacted = true;
               consumedAnchorIdx.add(ai);
             }
           }
         }
+
+        const isLast = idx === withUsage.length - 1;
+        const hasEndAfterLast =
+          isLast &&
+          ((c.runId !== "" && endedRunIds.has(c.runId)) ||
+            runEndAnchors.some((a) =>
+              a.atMs != null && c.atMs != null ? a.atMs >= c.atMs : a.rowid > c.rowid,
+            ) ||
+            (endedSessionStatus && stepInfo?.finishReason !== "tool_calls"));
+        const turnEnd =
+          stepInfo?.finishReason === "stop" ||
+          stepInfo?.finishReason === "end_turn" ||
+          (c.step != null && sessionCompleteSteps.has(c.step)) ||
+          (idx + 1 < withUsage.length && turnStartByIndex[idx + 1]) ||
+          hasEndAfterLast;
 
         return {
           id: c.id,
@@ -866,6 +959,8 @@ function queryLumenCortexParsedSession(
           error: c.discarded || "",
           effort,
           compacted,
+          turnStart: turnStartByIndex[idx],
+          turnEnd,
           contextUsedTokens: ctxUsed,
           contextMaxTokens: ctxMax,
         };
@@ -884,6 +979,13 @@ function queryLumenCortexParsedSession(
             (lastUnmetered?.requestId ? envelopeByRequestId.get(lastUnmetered.requestId)?.effort : "") ||
             (lastUnmetered?.step != null ? effortByStep.get(lastUnmetered.step) : "") ||
             latestEffort;
+          const newTurnAtFirstMetered =
+            lastUnmetered != null && withUsage.length > 0
+              ? hasRunStartBetween(lastUnmetered, withUsage[0])
+              : false;
+          if (perStepGens.length > 0) {
+            perStepGens[0].turnStart = newTurnAtFirstMetered;
+          }
           generations.push({
             id: "lumencortex-earlier-aggregate",
             timestampMs: lastUnmetered?.atMs ?? null,
@@ -897,6 +999,8 @@ function queryLumenCortexParsedSession(
             costUsd: null,
             status: "success",
             effort: firstEffort,
+            turnStart: true,
+            turnEnd: newTurnAtFirstMetered,
           });
         }
       }
@@ -930,6 +1034,8 @@ function queryLumenCortexParsedSession(
         status: sessionErrorText ? "error" : "success",
         error: sessionErrorText,
         effort: latestEffort || extractEffortFromModel(effectiveModel),
+        turnStart: true,
+        turnEnd: endedSessionStatus || endedRunIds.size > 0 || runEndAnchors.length > 0,
         contextUsedTokens: latestStepPromptTokens,
         contextMaxTokens: latestContextLimit,
       });

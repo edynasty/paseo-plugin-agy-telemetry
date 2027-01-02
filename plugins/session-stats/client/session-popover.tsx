@@ -198,6 +198,8 @@ function SessionStatsBody({
   const visibleSeries = series.slice(chartWindow.start, chartWindow.end);
   const hasHistoryNav = series.length > DEFAULT_CHART_WINDOW_SIZE;
   const hasCompactionInWindow = visibleSeries.some((p) => p.compacted);
+  const hasTurnStartInWindow = visibleSeries.some((p) => p.turnStart);
+  const hasTurnEndInWindow = visibleSeries.some((p) => p.turnEnd);
   const lastCompactSeriesIdx = series.reduce((acc, p, idx) => (p.compacted ? idx : acc), -1);
   const firstVisibleNum = visibleSeries.length > 0 ? visibleSeries[0].idx + 1 : 0;
   const lastVisibleNum = visibleSeries.length > 0 ? visibleSeries[visibleSeries.length - 1].idx + 1 : 0;
@@ -221,6 +223,8 @@ function SessionStatsBody({
   const hoveredSpeedColor = darkSurface ? "#60a5fa" : "#2563eb";
   const hoveredCacheColor = darkSurface ? "#a3e635" : "#3f6212";
   const hoveredCompactionColor = darkSurface ? "#fbbf24" : "#b45309";
+  const hoveredUserTurnColor = darkSurface ? "#22d3ee" : "#0e7490";
+  const hoveredTurnEndColor = darkSurface ? "#f472b6" : "#be185d";
 
   const chartAvgSpeed = (() => {
     const valid = visibleSeries.map((p) => p.tps).filter((v): v is number => v != null && v > 0);
@@ -597,25 +601,39 @@ function SessionStatsBody({
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
-              gap: 8,
+              gap: 6,
               overflow: "hidden",
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 0 }}>
-              <View style={{ width: 9, height: 2.5, borderRadius: 1.5, backgroundColor: "#3b82f6" }} />
-              <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted }}>速度 (tok/s)</Text>
-            </View>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
-              {hasCompactionInWindow ? (
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                  <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: "#f59e0b" }} />
-                  <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted }}>压缩</Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <View style={{ width: 9, height: 2.5, borderRadius: 1.5, backgroundColor: "#3b82f6" }} />
+                <Text numberOfLines={1} style={{ fontSize: 10.5, color: colors.foregroundMuted }}>速度</Text>
+              </View>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <View style={{ width: 9, height: 2.5, borderRadius: 1.5, backgroundColor: "#84cc16" }} />
+                <Text numberOfLines={1} style={{ fontSize: 10.5, color: colors.foregroundMuted }}>缓存</Text>
+              </View>
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flexShrink: 0 }}>
+              {hasTurnStartInWindow ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                  <View style={{ width: 5.5, height: 5.5, borderRadius: 2.75, backgroundColor: "#06b6d4" }} />
+                  <Text numberOfLines={1} style={{ fontSize: 10.5, color: colors.foregroundMuted }}>用户</Text>
                 </View>
               ) : null}
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                <View style={{ width: 9, height: 2.5, borderRadius: 1.5, backgroundColor: "#84cc16" }} />
-                <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted }}>缓存命中率 (%)</Text>
-              </View>
+              {hasTurnEndInWindow ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                  <View style={{ width: 5.5, height: 5.5, borderRadius: 2.75, backgroundColor: "#ec4899" }} />
+                  <Text numberOfLines={1} style={{ fontSize: 10.5, color: colors.foregroundMuted }}>结束</Text>
+                </View>
+              ) : null}
+              {hasCompactionInWindow ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                  <View style={{ width: 5.5, height: 5.5, borderRadius: 2.75, backgroundColor: "#f59e0b" }} />
+                  <Text numberOfLines={1} style={{ fontSize: 10.5, color: colors.foregroundMuted }}>压缩</Text>
+                </View>
+              ) : null}
             </View>
           </View>
 
@@ -669,6 +687,16 @@ function SessionStatsBody({
                     {activePointReadout.outputText}
                   </Text>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                    {activePointReadout.turnStart ? (
+                      <View style={{ height: 16, justifyContent: "center", paddingHorizontal: 5, borderRadius: 4, backgroundColor: withAlpha("#06b6d4", 0.18) }}>
+                        <Text numberOfLines={1} style={{ fontSize: 10, lineHeight: 12, fontWeight: "700", color: hoveredUserTurnColor }}>用户</Text>
+                      </View>
+                    ) : null}
+                    {activePointReadout.turnEnd ? (
+                      <View style={{ height: 16, justifyContent: "center", paddingHorizontal: 5, borderRadius: 4, backgroundColor: withAlpha("#ec4899", 0.18) }}>
+                        <Text numberOfLines={1} style={{ fontSize: 10, lineHeight: 12, fontWeight: "700", color: hoveredTurnEndColor }}>结束</Text>
+                      </View>
+                    ) : null}
                     {activePointReadout.compacted ? (
                       <View style={{ height: 16, justifyContent: "center", paddingHorizontal: 5, borderRadius: 4, backgroundColor: withAlpha("#f59e0b", 0.18) }}>
                         <Text numberOfLines={1} style={{ fontSize: 10, lineHeight: 12, fontWeight: "700", color: hoveredCompactionColor }}>压缩</Text>

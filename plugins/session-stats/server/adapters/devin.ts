@@ -76,6 +76,8 @@ function queryDevinParsedSession(
     const distinctStepIds = new Set<string>();
     const fallbackToolIds = new Set<string>();
     const assistantByKey = new Map<string, { score: number; gen: NormalizedGeneration }>();
+    let pendingTurnStart = false;
+    let lastAssistantKey: string | null = null;
 
     for (const row of rows) {
       let cm: Record<string, unknown>;
@@ -99,6 +101,11 @@ function queryDevinParsedSession(
       if (role === "user") {
         allUserIds.add(msgId);
         if (meta.is_user_input === true) explicitUserIds.add(msgId);
+        pendingTurnStart = true;
+        if (lastAssistantKey) {
+          const prevAsst = assistantByKey.get(lastAssistantKey);
+          if (prevAsst) prevAsst.gen.turnEnd = true;
+        }
         continue;
       }
 
@@ -143,6 +150,18 @@ function queryDevinParsedSession(
         ? ""
         : extractEffortFromModel(rawGenModel, rawGenModel ? "" : sessionModel);
 
+      const prev = assistantByKey.get(dedupKey);
+      const turnStart = prev
+        ? Boolean(prev.gen.turnStart)
+        : !isCompactor && (pendingTurnStart || assistantByKey.size === 0);
+      if (!prev && !isCompactor && pendingTurnStart) {
+        pendingTurnStart = false;
+      }
+      const normFinish = finishReason.trim().toLowerCase();
+      const turnEnd =
+        (!isCompactor && (normFinish === "stop" || normFinish === "end_turn")) ||
+        Boolean(prev?.gen.turnEnd);
+
       const gen: NormalizedGeneration = {
         id: dedupKey,
         timestampMs,
@@ -150,6 +169,8 @@ function queryDevinParsedSession(
         responseModel,
         effort,
         compacted: isCompactor,
+        turnStart,
+        turnEnd,
         inputTokens: inTok + cacheCreate,
         cacheReadTokens: cacheRead,
         outputTokens: outTok,
@@ -163,9 +184,13 @@ function queryDevinParsedSession(
       };
 
       const score = outTok + (contextIn ?? 0) + (metrics ? 1 : 0);
-      const prev = assistantByKey.get(dedupKey);
       if (!prev || score >= prev.score) {
         assistantByKey.set(dedupKey, { score, gen });
+      } else if (turnEnd) {
+        prev.gen.turnEnd = true;
+      }
+      if (!isCompactor) {
+        lastAssistantKey = dedupKey;
       }
     }
 

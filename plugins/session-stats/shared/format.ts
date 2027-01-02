@@ -313,6 +313,8 @@ export interface ChartPointReadout {
   speedText: string | null;
   cacheText: string | null;
   compacted: boolean;
+  turnStart: boolean;
+  turnEnd: boolean;
 }
 
 export function formatChartPointReadout(
@@ -323,6 +325,8 @@ export function formatChartPointReadout(
     tps: number | null;
     cacheHitPct: number | null;
     compacted?: boolean;
+    turnStart?: boolean;
+    turnEnd?: boolean;
   },
   options: {
     selected?: boolean;
@@ -354,6 +358,8 @@ export function formatChartPointReadout(
     speedText,
     cacheText,
     compacted: Boolean(point.compacted),
+    turnStart: Boolean(point.turnStart),
+    turnEnd: Boolean(point.turnEnd),
   };
 }
 

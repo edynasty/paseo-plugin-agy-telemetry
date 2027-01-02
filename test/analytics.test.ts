@@ -531,11 +531,20 @@ describe("pricing & formatting", () => {
     );
   });
 
-  it("formats chart point readout with cache hit rate, index, and compaction state", () => {
+  it("formats chart point readout with cache hit rate, index, and compaction/turn markers", () => {
     for (const formatter of [formatChartPointReadout, formatSessionStatsChartPointReadout]) {
       assert.deepEqual(
         formatter(
-          { idx: 11, outputTokens: 3300, ttftMs: 1200, tps: 137.6, cacheHitPct: 92.1, compacted: true },
+          {
+            idx: 11,
+            outputTokens: 3300,
+            ttftMs: 1200,
+            tps: 137.6,
+            cacheHitPct: 92.1,
+            compacted: true,
+            turnStart: true,
+            turnEnd: true,
+          },
           { selected: true, tokenUnit: "kmb" },
         ),
         {
@@ -545,6 +554,8 @@ describe("pricing & formatting", () => {
           speedText: "137.6 tok/s",
           cacheText: "缓存 92.1%",
           compacted: true,
+          turnStart: true,
+          turnEnd: true,
         },
       );
 
@@ -560,6 +571,8 @@ describe("pricing & formatting", () => {
           speedText: "98.4 tok/s",
           cacheText: "缓存 0.0%",
           compacted: false,
+          turnStart: false,
+          turnEnd: false,
         },
       );
 
@@ -575,6 +588,8 @@ describe("pricing & formatting", () => {
           speedText: null,
           cacheText: "缓存 84.5%",
           compacted: false,
+          turnStart: false,
+          turnEnd: false,
         },
       );
 
@@ -590,6 +605,8 @@ describe("pricing & formatting", () => {
           speedText: "137.6 tok/s",
           cacheText: null,
           compacted: false,
+          turnStart: false,
+          turnEnd: false,
         },
       );
 
@@ -605,6 +622,8 @@ describe("pricing & formatting", () => {
           speedText: "137.6 tok/s",
           cacheText: "缓存 92.1%",
           compacted: true,
+          turnStart: false,
+          turnEnd: false,
         },
       );
     }
@@ -3979,6 +3998,303 @@ describe("multi-provider formatters, pricing & adapters", () => {
         [false, true, false],
       );
     } finally {
+      clearClaudeCache();
+      clearCodexCache();
+      clearOmpCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("tags user turn start and turn/session end points across LumenCortex, Claude, Codex, and OMP", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-turn-markers-"));
+    const { sqlite, openWritable } = createTestSqlite();
+    try {
+      // 1. Multi-run LumenCortex DB where sequence resets per run_id
+      {
+        const stateRoot = join(dir, "lc-state");
+        const workDir = join(dir, "lc-work");
+        mkdirSync(workDir, { recursive: true });
+        const wsKey = computeLumenCortexWorkspaceKey(workDir);
+        const wsDir = join(stateRoot, wsKey);
+        mkdirSync(wsDir, { recursive: true });
+        const dbPath = join(wsDir, "lumencortex.db");
+        const db = openWritable(dbPath);
+        db.exec(`
+          CREATE TABLE sessions (id TEXT PRIMARY KEY, created_at TEXT, updated_at TEXT, status TEXT, provider TEXT, model TEXT, model_ref TEXT, usage_json TEXT, error_json TEXT);
+          CREATE TABLE session_messages (session_id TEXT, seq INTEGER, role TEXT, content_json TEXT, created_at TEXT);
+          CREATE TABLE agent_steps (session_id TEXT, step INTEGER, json TEXT);
+          CREATE TABLE request_envelopes (request_id TEXT PRIMARY KEY, session_id TEXT, run_id TEXT, step INTEGER, attempt INTEGER, purpose TEXT, status TEXT, created_at TEXT, updated_at TEXT, effort_json TEXT);
+          CREATE TABLE runtime_events (id TEXT PRIMARY KEY, session_id TEXT, run_id TEXT, sequence INTEGER, type TEXT, event_json TEXT);
+          CREATE TABLE session_relations (parent_session_id TEXT, child_session_id TEXT);
+          CREATE TABLE child_run_spend (session_id TEXT, requests INTEGER, tokens INTEGER, cost REAL, unpriced INTEGER);
+        `);
+        const sid = "session_lc_turns";
+        db.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+          sid,
+          "2027-01-01T00:00:00.000Z",
+          "2027-01-01T00:05:00.000Z",
+          "completed",
+          "local",
+          "combo/claude-sonnet",
+          "local/claude-sonnet",
+          null,
+          null,
+        );
+        db.prepare("INSERT INTO agent_steps VALUES (?, ?, ?)").run(sid, 1, JSON.stringify({ step: 1, finishReason: "tool_calls", modelRef: "local/claude-sonnet" }));
+        db.prepare("INSERT INTO agent_steps VALUES (?, ?, ?)").run(sid, 2, JSON.stringify({ step: 2, finishReason: "stop", modelRef: "local/claude-sonnet" }));
+        db.prepare("INSERT INTO agent_steps VALUES (?, ?, ?)").run(sid, 3, JSON.stringify({ step: 3, finishReason: "stop", modelRef: "local/claude-sonnet" }));
+        const insertEv = db.prepare("INSERT INTO runtime_events VALUES (?, ?, ?, ?, ?, ?)");
+        const mkComplete = (id: string, at: string, step: number, outTok: number) =>
+          JSON.stringify({
+            id,
+            at,
+            type: "llm.complete",
+            sessionId: sid,
+            data: {
+              step,
+              requestId: `rq-${step}`,
+              modelRef: "local/claude-sonnet",
+              purpose: "main",
+              elapsedMs: 4000,
+              usage: {
+                promptTokens: 10000,
+                completionTokens: outTok,
+                totalTokens: 10000 + outTok,
+                inputUsage: { cacheRead: { tokens: 8000, known: 1 }, ordinary: { tokens: 2000, known: 1 } },
+              },
+            },
+          });
+        // Run 1: sequences 1..10 (steps 1 -> tool -> step 2 stop)
+        insertEv.run("e1", sid, "run-1", 1, "run.started", JSON.stringify({ id: "e1", at: "2027-01-01T00:00:01.000Z", data: {} }));
+        insertEv.run("e2", sid, "run-1", 4, "llm.complete", mkComplete("e2", "2027-01-01T00:00:10.000Z", 1, 200));
+        insertEv.run("e3", sid, "run-1", 9, "llm.complete", mkComplete("e3", "2027-01-01T00:00:20.000Z", 2, 400));
+        insertEv.run("e4", sid, "run-1", 10, "session.complete", JSON.stringify({ id: "e4", at: "2027-01-01T00:00:21.000Z", data: { step: 2 } }));
+        // Run 2: sequence RESETS to 1..5! (step 3 stop)
+        insertEv.run("e5", sid, "run-2", 2, "session.message", JSON.stringify({ id: "e5", at: "2027-01-01T00:01:00.000Z", data: { role: "user" } }));
+        insertEv.run("e6", sid, "run-2", 3, "run.started", JSON.stringify({ id: "e6", at: "2027-01-01T00:01:00.500Z", data: {} }));
+        insertEv.run("e7", sid, "run-2", 5, "llm.complete", mkComplete("e7", "2027-01-01T00:01:10.000Z", 3, 600));
+        insertEv.run("e8", sid, "run-2", 6, "run.stopped", JSON.stringify({ id: "e8", at: "2027-01-01T00:01:11.000Z", data: {} }));
+        db.close();
+
+        clearLumenCortexCache();
+        const lcSnap = readLumenCortexSessionTelemetry({
+          agentId: "agent-lc-turns",
+          sessionId: sid,
+          cwd: workDir,
+          model: "local/claude-sonnet",
+          pricingMode: "promo",
+          stateRoot,
+          sqlite,
+        });
+        assert.ok(lcSnap);
+        // Must preserve true chronological order across runs (200, 400, 600 — NOT interleaved!)
+        assert.deepEqual(
+          lcSnap.recentSeries.map((p) => p.outputTokens),
+          [200, 400, 600],
+        );
+        assert.deepEqual(
+          lcSnap.recentSeries.map((p) => p.turnStart),
+          [true, false, true],
+        );
+        assert.deepEqual(
+          lcSnap.recentSeries.map((p) => p.turnEnd),
+          [false, true, true],
+        );
+      }
+
+      // 2. Claude Code: tool_use -> end_turn -> next user -> end_turn
+      const claudeDir = join(dir, "claude", "proj");
+      mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        join(claudeDir, "claude-turns.jsonl"),
+        [
+          JSON.stringify({ type: "user", timestamp: "2027-01-01T00:00:00.000Z", message: { role: "user", content: "turn 1" } }),
+          JSON.stringify({
+            type: "assistant",
+            timestamp: "2027-01-01T00:00:05.000Z",
+            message: {
+              id: "c1",
+              model: "claude-sonnet-4-6",
+              content: [{ type: "tool_use", id: "t1", name: "bash" }],
+              stop_reason: "tool_use",
+              usage: { input_tokens: 1000, cache_read_input_tokens: 0, output_tokens: 100 },
+            },
+          }),
+          JSON.stringify({
+            type: "user",
+            timestamp: "2027-01-01T00:00:06.000Z",
+            message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "done" }] },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            timestamp: "2027-01-01T00:00:10.000Z",
+            message: {
+              id: "c2",
+              model: "claude-sonnet-4-6",
+              content: [{ type: "text", text: "finished turn 1" }],
+              stop_reason: "end_turn",
+              usage: { input_tokens: 500, cache_read_input_tokens: 1000, output_tokens: 200 },
+            },
+          }),
+          JSON.stringify({ type: "user", timestamp: "2027-01-01T00:01:00.000Z", message: { role: "user", content: "turn 2" } }),
+          JSON.stringify({
+            type: "assistant",
+            timestamp: "2027-01-01T00:01:05.000Z",
+            message: {
+              id: "c3",
+              model: "claude-sonnet-4-6",
+              content: [{ type: "text", text: "finished turn 2" }],
+              stop_reason: "end_turn",
+              usage: { input_tokens: 300, cache_read_input_tokens: 1500, output_tokens: 150 },
+            },
+          }),
+        ].join("\n"),
+      );
+      clearClaudeCache();
+      const claudeSnap = readClaudeSessionTelemetry({
+        agentId: "claude-turns-a",
+        sessionId: "claude-turns",
+        nativeHandle: null,
+        model: "claude-sonnet-4-6",
+        pricingMode: "promo",
+        searchDirs: [join(dir, "claude")],
+      });
+      assert.ok(claudeSnap);
+      assert.deepEqual(
+        claudeSnap.recentSeries.map((p) => p.turnStart),
+        [true, false, true],
+      );
+      assert.deepEqual(
+        claudeSnap.recentSeries.map((p) => p.turnEnd),
+        [false, true, true],
+      );
+
+      // 3. OMP: user -> toolUse -> stop -> user -> stop
+      const ompDir = join(dir, "omp", "proj");
+      mkdirSync(ompDir, { recursive: true });
+      writeFileSync(
+        join(ompDir, "omp-turns.jsonl"),
+        [
+          JSON.stringify({ type: "message", timestamp: "2027-01-01T00:00:00.000Z", message: { role: "user", content: "q1" } }),
+          JSON.stringify({
+            type: "message",
+            id: "o1",
+            timestamp: "2027-01-01T00:00:04.000Z",
+            message: { role: "assistant", model: "claude-sonnet-4-6", stopReason: "toolUse", duration: 2000, usage: { input: 1000, cacheRead: 0, output: 100 } },
+          }),
+          JSON.stringify({
+            type: "message",
+            id: "o2",
+            timestamp: "2027-01-01T00:00:09.000Z",
+            message: { role: "assistant", model: "claude-sonnet-4-6", stopReason: "stop", duration: 2000, usage: { input: 200, cacheRead: 1000, output: 200 } },
+          }),
+          JSON.stringify({ type: "message", timestamp: "2027-01-01T00:01:00.000Z", message: { role: "user", content: "q2" } }),
+          JSON.stringify({
+            type: "message",
+            id: "o3",
+            timestamp: "2027-01-01T00:01:05.000Z",
+            message: { role: "assistant", model: "claude-sonnet-4-6", stopReason: "stop", duration: 2000, usage: { input: 200, cacheRead: 1200, output: 150 } },
+          }),
+        ].join("\n"),
+      );
+      clearOmpCache();
+      const ompSnap = readOmpSessionTelemetry({
+        agentId: "omp-turns-a",
+        sessionId: "omp-turns",
+        nativeHandle: null,
+        provider: "omp",
+        model: "claude-sonnet-4-6",
+        pricingMode: "promo",
+        sessionsDir: join(dir, "omp"),
+      });
+      assert.ok(ompSnap);
+      assert.deepEqual(
+        ompSnap.recentSeries.map((p) => p.turnStart),
+        [true, false, true],
+      );
+      assert.deepEqual(
+        ompSnap.recentSeries.map((p) => p.turnEnd),
+        [false, true, true],
+      );
+
+      // 4. Codex: task_started -> 2 gens -> task_complete -> task_started -> 1 gen -> turn_aborted
+      const codexDir = join(dir, "codex");
+      mkdirSync(codexDir, { recursive: true });
+      writeFileSync(
+        join(codexDir, "rollout-codex-turns.jsonl"),
+        [
+          JSON.stringify({ type: "session_meta", timestamp: "2027-01-01T00:00:00.000Z", payload: { model: "gpt-5.4" } }),
+          JSON.stringify({ type: "event_msg", timestamp: "2027-01-01T00:00:01.000Z", payload: { type: "task_started" } }),
+          JSON.stringify({
+            type: "token_usage_record",
+            timestamp: "2027-01-01T00:00:05.000Z",
+            payload: {
+              response_id: "cx-1",
+              model: "gpt-5.4",
+              usage: { input_tokens: 5000, cached_input_tokens: 3000, output_tokens: 120, total_tokens: 5120 },
+            },
+          }),
+          JSON.stringify({
+            type: "token_usage_record",
+            timestamp: "2027-01-01T00:00:10.000Z",
+            payload: {
+              response_id: "cx-2",
+              model: "gpt-5.4",
+              usage: { input_tokens: 6000, cached_input_tokens: 5000, output_tokens: 180, total_tokens: 6180 },
+            },
+          }),
+          JSON.stringify({ type: "event_msg", timestamp: "2027-01-01T00:00:11.000Z", payload: { type: "task_complete" } }),
+          JSON.stringify({ type: "event_msg", timestamp: "2027-01-01T00:01:00.000Z", payload: { type: "task_started" } }),
+          JSON.stringify({
+            type: "token_usage_record",
+            timestamp: "2027-01-01T00:01:05.000Z",
+            payload: {
+              response_id: "cx-3",
+              model: "gpt-5.4",
+              usage: { input_tokens: 7000, cached_input_tokens: 6000, output_tokens: 90, total_tokens: 7090 },
+            },
+          }),
+          JSON.stringify({ type: "event_msg", timestamp: "2027-01-01T00:01:06.000Z", payload: { type: "turn_aborted" } }),
+        ].join("\n"),
+      );
+      clearCodexCache();
+      const codexSnap = readCodexSessionTelemetry({
+        agentId: "codex-turns-a",
+        threadId: "codex-turns",
+        model: "gpt-5.4",
+        pricingMode: "promo",
+        sessionsDirs: [codexDir],
+      });
+      assert.ok(codexSnap);
+      assert.deepEqual(
+        codexSnap.recentSeries.map((p) => p.turnStart),
+        [true, false, true],
+      );
+      assert.deepEqual(
+        codexSnap.recentSeries.map((p) => p.turnEnd),
+        [false, true, true],
+      );
+
+      // 5. AGY SQLite: collects step_type=14 user input steps and final planner step metadata
+      const agyDbPath = join(dir, "agy-turns.db");
+      const agyDb = openWritable(agyDbPath);
+      agyDb.exec(`
+        CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);
+        CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);
+      `);
+      const insStep = agyDb.prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)");
+      insStep.run(0, 14, 3, Buffer.alloc(0));
+      insStep.run(1, 15, 3, Buffer.alloc(0));
+      insStep.run(2, 132, 3, Buffer.alloc(0));
+      insStep.run(3, 15, 3, Buffer.alloc(0));
+      insStep.run(4, 14, 3, Buffer.alloc(0));
+      insStep.run(5, 15, 3, Buffer.alloc(0));
+      const parsedAgy = parseOpenConversationDatabase(agyDb, "agy-turns", "cli", agyDbPath, Date.now());
+      agyDb.close();
+      assert.deepEqual(parsedAgy.userInputSteps, [0, 4]);
+      assert.deepEqual(parsedAgy.lastStepMeta, { idx: 5, stepType: 15, status: 3 });
+    } finally {
+      clearLumenCortexCache();
       clearClaudeCache();
       clearCodexCache();
       clearOmpCache();
