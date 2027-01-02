@@ -64,6 +64,7 @@ import {
 } from "../shared/contracts";
 import { clearTelemetryAgentIdStamps, resolveSessionTelemetryBatch } from "../server/session";
 import {
+  formatChartPointReadout,
   formatComposerActionLabel,
   formatCurrency,
   formatDurationZh,
@@ -72,6 +73,7 @@ import {
   formatSpeedTriggerTitle,
   formatTokens,
 } from "../shared/format";
+import { formatChartPointReadout as formatSessionStatsChartPointReadout } from "../plugins/session-stats/shared/format";
 import { estimateCacheSavingsUsd, estimateCost, resolveActiveRate } from "../shared/pricing";
 
 // ---------------------------------------------------------------------------
@@ -520,6 +522,75 @@ describe("pricing & formatting", () => {
       formatComposerActionLabel({ requests: 3, latestTps: null, avgTps: null, contextUsedPercent: 12.6 }),
       "13% · 3次",
     );
+  });
+
+  it("formats chart point readout with cache hit rate when cursor line is active", () => {
+    for (const formatter of [formatChartPointReadout, formatSessionStatsChartPointReadout]) {
+      assert.deepEqual(
+        formatter(
+          { outputTokens: 3300, ttftMs: 1200, tps: 137.6, cacheHitPct: 92.1 },
+          { selected: true, tokenUnit: "kmb" },
+        ),
+        {
+          outputText: "输出 3.3k",
+          ttftText: "TTFT 1.2秒",
+          speedText: "137.6 tok/s",
+          cacheText: "缓存 92.1%",
+        },
+      );
+
+      assert.deepEqual(
+        formatter(
+          { outputTokens: 12000, ttftMs: null, tps: 98.4, cacheHitPct: 0 },
+          { selected: true, tokenUnit: "wan" },
+        ),
+        {
+          outputText: "输出 1.2万",
+          ttftText: null,
+          speedText: "98.4 tok/s",
+          cacheText: "缓存 0.0%",
+        },
+      );
+
+      assert.deepEqual(
+        formatter(
+          { outputTokens: 800, ttftMs: 0, tps: null, cacheHitPct: 84.5 },
+          { selected: true },
+        ),
+        {
+          outputText: "输出 800",
+          ttftText: null,
+          speedText: null,
+          cacheText: "缓存 84.5%",
+        },
+      );
+
+      assert.deepEqual(
+        formatter(
+          { outputTokens: 3300, ttftMs: 1200, tps: 137.6, cacheHitPct: null },
+          { selected: true },
+        ),
+        {
+          outputText: "输出 3.3k",
+          ttftText: "TTFT 1.2秒",
+          speedText: "137.6 tok/s",
+          cacheText: null,
+        },
+      );
+
+      assert.deepEqual(
+        formatter(
+          { outputTokens: 3300, ttftMs: 1200, tps: 137.6, cacheHitPct: 92.1 },
+          { selected: false },
+        ),
+        {
+          outputText: "输出 3.3k",
+          ttftText: "TTFT 1.2秒",
+          speedText: null,
+          cacheText: null,
+        },
+      );
+    }
   });
 });
 

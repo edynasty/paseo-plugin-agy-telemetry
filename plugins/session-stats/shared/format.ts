@@ -305,3 +305,39 @@ export function formatComposerActionLabel(
   const speedPart = speed && speed > 0 ? `${Math.round(speed)}/s` : `${input.requests}次`;
   return [ctxPart, speedPart].filter(Boolean).join(" · ");
 }
+
+export interface ChartPointReadout {
+  outputText: string;
+  ttftText: string | null;
+  speedText: string | null;
+  cacheText: string | null;
+}
+
+export function formatChartPointReadout(
+  point: {
+    outputTokens: number;
+    ttftMs: number | null;
+    tps: number | null;
+    cacheHitPct: number | null;
+  },
+  options: {
+    selected: boolean;
+    tokenUnit?: TokenUnit;
+  },
+): ChartPointReadout {
+  const tokenUnit = options.tokenUnit ?? "kmb";
+  const outputText = `输出 ${formatTokens(point.outputTokens, tokenUnit)}`;
+  const ttftText =
+    typeof point.ttftMs === "number" && Number.isFinite(point.ttftMs) && point.ttftMs > 0
+      ? `TTFT ${formatDurationZh(point.ttftMs)}`
+      : null;
+  const speedText =
+    options.selected && typeof point.tps === "number" && Number.isFinite(point.tps) && point.tps > 0
+      ? `${point.tps.toFixed(1)} tok/s`
+      : null;
+  const cacheText =
+    options.selected && typeof point.cacheHitPct === "number" && Number.isFinite(point.cacheHitPct)
+      ? `缓存 ${formatPercent(point.cacheHitPct)}`
+      : null;
+  return { outputText, ttftText, speedText, cacheText };
+}

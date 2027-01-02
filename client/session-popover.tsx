@@ -15,6 +15,7 @@ import {
   type SessionTelemetrySnapshot,
 } from "../shared/contracts";
 import {
+  formatChartPointReadout,
   formatCount,
   formatCurrency,
   formatDurationZh,
@@ -33,7 +34,7 @@ import { isSheetLayout } from "./console/bottom/geometry";
 import { closePopover } from "./console/bottom/popoverState";
 import { classifyCacheStatus, formatDurationCompact } from "./console/bottom/speedLogic";
 import { telemetryStore } from "./store";
-import { effortToneColor, MONO_FONT, TABULAR_NUMS, withAlpha } from "./theme";
+import { effortToneColor, isDarkSurface, MONO_FONT, TABULAR_NUMS, withAlpha } from "./theme";
 
 function StatRow({
   label,
@@ -197,6 +198,12 @@ function SessionStatsBody({
     selectedPointIdx != null && selectedPointIdx >= 0 && selectedPointIdx < series.length
       ? series[selectedPointIdx]
       : series[series.length - 1] ?? null;
+  const activePointReadout = activePoint
+    ? formatChartPointReadout(activePoint, { selected: selectedPointIdx != null, tokenUnit })
+    : null;
+  const darkSurface = isDarkSurface(theme);
+  const hoveredSpeedColor = darkSurface ? "#60a5fa" : "#2563eb";
+  const hoveredCacheColor = darkSurface ? "#a3e635" : "#3f6212";
 
   const chartAvgSpeed = (() => {
     const valid = series.map((p) => p.tps).filter((v): v is number => v != null && v > 0);
@@ -545,7 +552,7 @@ function SessionStatsBody({
             </View>
 
             {/* Footer readout for hovered / latest sample */}
-            {activePoint ? (
+            {activePoint && activePointReadout ? (
               <View
                 style={{
                   flexDirection: "row",
@@ -559,16 +566,21 @@ function SessionStatsBody({
               >
                 <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 8, rowGap: 2, flexShrink: 1 }}>
                   <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
-                    {`输出 ${formatTokens(activePoint.outputTokens, tokenUnit)}`}
+                    {activePointReadout.outputText}
                   </Text>
-                  {activePoint.ttftMs != null ? (
+                  {activePointReadout.ttftText ? (
                     <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
-                      {`TTFT ${formatDurationZh(activePoint.ttftMs)}`}
+                      {activePointReadout.ttftText}
                     </Text>
                   ) : null}
-                  {selectedPointIdx != null && activePoint.tps != null ? (
-                    <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "600", color: colors.foreground, ...TABULAR_NUMS }}>
-                      {`${activePoint.tps.toFixed(1)} tok/s`}
+                  {activePointReadout.speedText ? (
+                    <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "600", color: hoveredSpeedColor, ...TABULAR_NUMS }}>
+                      {activePointReadout.speedText}
+                    </Text>
+                  ) : null}
+                  {activePointReadout.cacheText ? (
+                    <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "600", color: hoveredCacheColor, ...TABULAR_NUMS }}>
+                      {activePointReadout.cacheText}
                     </Text>
                   ) : null}
                 </View>

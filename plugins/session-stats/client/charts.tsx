@@ -143,7 +143,34 @@ export function ThroughputCacheChart({
           </View>
         );
       })}
-      {activeIdx >= 0 && points[activeIdx]?.tps != null ? (
+      {selectedIndex != null && activeIdx >= 0 ? (
+        <View
+          style={{
+            position: "absolute",
+            left: xOf(activeIdx),
+            top: padY - 4,
+            height: h + 6,
+            width: 1,
+            borderLeftWidth: 1,
+            borderStyle: "dashed",
+            borderColor: withAlpha(theme.colors.foregroundMuted, 0.65),
+          }}
+        />
+      ) : null}
+      {activeIdx >= 0 && points[activeIdx]?.cacheHitPct != null ? (
+        <View
+          style={{
+            position: "absolute",
+            left: xOf(activeIdx) - 3.25,
+            top: yCache(points[activeIdx].cacheHitPct!) - 3.25,
+            width: 6.5,
+            height: 6.5,
+            borderRadius: 3.25,
+            backgroundColor: cacheColor,
+          }}
+        />
+      ) : null}
+      {activeIdx >= 0 && points[activeIdx]?.tps != null && points[activeIdx].tps! > 0 ? (
         <View
           style={{
             position: "absolute",
