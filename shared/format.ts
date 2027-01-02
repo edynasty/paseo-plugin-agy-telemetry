@@ -325,13 +325,13 @@ export function formatChartPointReadout(
     compacted?: boolean;
   },
   options: {
-    selected: boolean;
+    selected?: boolean;
     tokenUnit?: TokenUnit;
-  },
+  } = {},
 ): ChartPointReadout {
   const tokenUnit = options.tokenUnit ?? "kmb";
   const indexText =
-    options.selected && typeof point.idx === "number" && Number.isFinite(point.idx) && point.idx >= 0
+    typeof point.idx === "number" && Number.isFinite(point.idx) && point.idx >= 0
       ? `#${Math.floor(point.idx) + 1}`
       : null;
   const outputText = `输出 ${formatTokens(point.outputTokens, tokenUnit)}`;
@@ -340,11 +340,11 @@ export function formatChartPointReadout(
       ? `TTFT ${formatDurationZh(point.ttftMs)}`
       : null;
   const speedText =
-    options.selected && typeof point.tps === "number" && Number.isFinite(point.tps) && point.tps > 0
+    typeof point.tps === "number" && Number.isFinite(point.tps) && point.tps > 0
       ? `${point.tps.toFixed(1)} tok/s`
       : null;
   const cacheText =
-    options.selected && typeof point.cacheHitPct === "number" && Number.isFinite(point.cacheHitPct)
+    typeof point.cacheHitPct === "number" && Number.isFinite(point.cacheHitPct)
       ? `缓存 ${formatPercent(point.cacheHitPct)}`
       : null;
   return {

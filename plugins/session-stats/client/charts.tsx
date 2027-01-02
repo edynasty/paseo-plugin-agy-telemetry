@@ -66,7 +66,10 @@ export function ThroughputCacheChart({
   if (Platform.OS === "web") {
     return (
       <View
-        onLayout={(e: LayoutChangeEvent) => setNativeWidth(Math.round(e.nativeEvent.layout.width))}
+        onLayout={(e: LayoutChangeEvent) => {
+          const next = Math.round(e.nativeEvent.layout.width);
+          if (next > 0 && next !== nativeWidth) setNativeWidth(next);
+        }}
         style={{ width: "100%", height }}
       >
         <WebThroughputCacheChart
@@ -103,7 +106,10 @@ export function ThroughputCacheChart({
 
   return (
     <View
-      onLayout={(e: LayoutChangeEvent) => setNativeWidth(Math.round(e.nativeEvent.layout.width))}
+      onLayout={(e: LayoutChangeEvent) => {
+        const next = Math.round(e.nativeEvent.layout.width);
+        if (next > 0 && next !== nativeWidth) setNativeWidth(next);
+      }}
       style={{ width: "100%", height, position: "relative" }}
     >
       {avgTps != null && avgTps > 0 ? (

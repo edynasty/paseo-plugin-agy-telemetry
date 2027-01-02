@@ -539,11 +539,11 @@ function SessionStatsBody({
               gap: 6,
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-              <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>
+            <View style={{ height: 16, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>
                 近期吞吐与缓存
               </Text>
-              <Text style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
+              <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
                 {hasHistoryNav
                   ? chartAvgSpeed != null
                     ? `均值 ${chartAvgSpeed.toFixed(1)} tok/s`
@@ -559,7 +559,7 @@ function SessionStatsBody({
             </View>
 
             {hasHistoryNav ? (
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <View style={{ height: 22, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                   <Pressable
                     accessibilityRole="button"
@@ -567,16 +567,18 @@ function SessionStatsBody({
                     disabled={!chartWindow.canGoBack}
                     onPress={() => panChart(-1)}
                     style={{
+                      height: 20,
+                      justifyContent: "center",
+                      alignItems: "center",
                       paddingHorizontal: 6,
-                      paddingVertical: 1.5,
                       borderRadius: 4,
                       backgroundColor: withAlpha(colors.foregroundMuted, chartWindow.canGoBack ? 0.16 : 0.06),
                       opacity: chartWindow.canGoBack ? 1 : 0.4,
                     }}
                   >
-                    <Text style={{ fontSize: 11, fontWeight: "700", color: colors.foreground }}>‹</Text>
+                    <Text style={{ fontSize: 11, lineHeight: 13, fontWeight: "700", color: colors.foreground }}>‹</Text>
                   </Pressable>
-                  <Text style={{ fontSize: 10.5, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
+                  <Text numberOfLines={1} style={{ fontSize: 10.5, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
                     {`第 ${firstVisibleNum}–${lastVisibleNum} / ${totalSeriesNum} 次`}
                   </Text>
                   <Pressable
@@ -585,14 +587,16 @@ function SessionStatsBody({
                     disabled={!chartWindow.canGoForward}
                     onPress={() => panChart(1)}
                     style={{
+                      height: 20,
+                      justifyContent: "center",
+                      alignItems: "center",
                       paddingHorizontal: 6,
-                      paddingVertical: 1.5,
                       borderRadius: 4,
                       backgroundColor: withAlpha(colors.foregroundMuted, chartWindow.canGoForward ? 0.16 : 0.06),
                       opacity: chartWindow.canGoForward ? 1 : 0.4,
                     }}
                   >
-                    <Text style={{ fontSize: 11, fontWeight: "700", color: colors.foreground }}>›</Text>
+                    <Text style={{ fontSize: 11, lineHeight: 13, fontWeight: "700", color: colors.foreground }}>›</Text>
                   </Pressable>
                 </View>
                 {!chartWindow.isAtLatest ? (
@@ -604,13 +608,15 @@ function SessionStatsBody({
                       setSelectedPointIdx(null);
                     }}
                     style={{
+                      height: 20,
+                      justifyContent: "center",
+                      alignItems: "center",
                       paddingHorizontal: 6,
-                      paddingVertical: 1.5,
                       borderRadius: 4,
                       backgroundColor: withAlpha(colors.accent, 0.16),
                     }}
                   >
-                    <Text style={{ fontSize: 10, fontWeight: "600", color: colors.accent }}>回到最新</Text>
+                    <Text numberOfLines={1} style={{ fontSize: 10, lineHeight: 12, fontWeight: "600", color: colors.accent }}>回到最新</Text>
                   </Pressable>
                 ) : lastCompactSeriesIdx >= 0 && !hasCompactionInWindow ? (
                   <Pressable
@@ -628,13 +634,15 @@ function SessionStatsBody({
                       setSelectedPointIdx(lastCompactSeriesIdx - targetStart);
                     }}
                     style={{
+                      height: 20,
+                      justifyContent: "center",
+                      alignItems: "center",
                       paddingHorizontal: 6,
-                      paddingVertical: 1.5,
                       borderRadius: 4,
                       backgroundColor: withAlpha("#f59e0b", 0.16),
                     }}
                   >
-                    <Text style={{ fontSize: 10, fontWeight: "600", color: hoveredCompactionColor }}>
+                    <Text numberOfLines={1} style={{ fontSize: 10, lineHeight: 12, fontWeight: "600", color: hoveredCompactionColor }}>
                       查看压缩
                     </Text>
                   </Pressable>
@@ -652,143 +660,162 @@ function SessionStatsBody({
               height={78}
             />
 
-            {/* Legend */}
+            {/* Legend (fixed single-line height to prevent hover/pan vertical jitter) */}
             <View
               style={{
+                height: 16,
                 flexDirection: "row",
-                flexWrap: "wrap",
                 alignItems: "center",
                 justifyContent: "space-between",
-                columnGap: 10,
-                rowGap: 3,
-                paddingTop: 2,
+                gap: 8,
+                overflow: "hidden",
               }}
             >
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 0 }}>
                 <View style={{ width: 9, height: 2.5, borderRadius: 1.5, backgroundColor: "#3b82f6" }} />
-                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>速度 (tok/s)</Text>
+                <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted }}>速度 (tok/s)</Text>
               </View>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
                 {hasCompactionInWindow ? (
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                     <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: "#f59e0b" }} />
-                    <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>压缩</Text>
+                    <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted }}>压缩</Text>
                   </View>
                 ) : null}
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
                   <View style={{ width: 9, height: 2.5, borderRadius: 1.5, backgroundColor: "#84cc16" }} />
-                  <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>缓存命中率 (%)</Text>
+                  <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted }}>缓存命中率 (%)</Text>
                 </View>
               </View>
             </View>
 
-            {/* Footer readout for hovered / latest sample */}
-            {activePoint && activePointReadout ? (
-              <View
-                style={{
-                  flexDirection: "row",
-                  flexWrap: "wrap",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  columnGap: 8,
-                  rowGap: 4,
-                  paddingTop: 2,
-                }}
-              >
-                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 8, rowGap: 2, flexShrink: 1 }}>
-                  {activePointReadout.indexText ? (
-                    <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted, ...TABULAR_NUMS }}>
-                      {activePointReadout.indexText}
-                    </Text>
-                  ) : null}
-                  <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
-                    {activePointReadout.outputText}
-                  </Text>
-                  {activePointReadout.ttftText ? (
-                    <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
-                      {activePointReadout.ttftText}
-                    </Text>
-                  ) : null}
-                  {activePointReadout.speedText ? (
-                    <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "600", color: hoveredSpeedColor, ...TABULAR_NUMS }}>
-                      {activePointReadout.speedText}
-                    </Text>
-                  ) : null}
-                  {activePointReadout.cacheText ? (
-                    <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "600", color: hoveredCacheColor, ...TABULAR_NUMS }}>
-                      {activePointReadout.cacheText}
-                    </Text>
-                  ) : null}
-                </View>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0, marginLeft: "auto" }}>
-                  {activePointReadout.compacted ? (
-                    <View
-                      style={{
-                        paddingHorizontal: 5,
-                        paddingVertical: 1.5,
-                        borderRadius: 4,
-                        backgroundColor: withAlpha("#f59e0b", 0.18),
-                      }}
-                    >
-                      <Text style={{ fontSize: 10, fontWeight: "700", color: hoveredCompactionColor }}>
-                        压缩
-                      </Text>
+            {/* Fixed-height 2-row footer readout (prevents bottom-anchored popover jitter on hover) */}
+            <View style={{ height: 40, justifyContent: "space-between", gap: 4 }}>
+              {activePoint && activePointReadout ? (
+                <>
+                  <View
+                    style={{
+                      height: 18,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      overflow: "hidden",
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1, minWidth: 0 }}>
+                      {activePointReadout.indexText ? (
+                        <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted, ...TABULAR_NUMS }}>
+                          {activePointReadout.indexText}
+                        </Text>
+                      ) : null}
+                      {activePointReadout.speedText ? (
+                        <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "600", color: hoveredSpeedColor, ...TABULAR_NUMS }}>
+                          {activePointReadout.speedText}
+                        </Text>
+                      ) : null}
+                      {activePointReadout.cacheText ? (
+                        <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "600", color: hoveredCacheColor, ...TABULAR_NUMS }}>
+                          {activePointReadout.cacheText}
+                        </Text>
+                      ) : null}
                     </View>
-                  ) : null}
-                  {activePoint.retries > 0 ? (
-                    <View
-                      style={{
-                        paddingHorizontal: 5,
-                        paddingVertical: 1,
-                        borderRadius: 4,
-                        backgroundColor: withAlpha(colors.statusWarning, 0.16),
-                      }}
-                    >
-                      <Text style={{ fontSize: 10, color: colors.statusWarning, ...TABULAR_NUMS }}>
-                        重试×{activePoint.retries}
+                    {activePointReadout.ttftText ? (
+                      <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted, flexShrink: 0, ...TABULAR_NUMS }}>
+                        {activePointReadout.ttftText}
                       </Text>
+                    ) : null}
+                  </View>
+                  <View
+                    style={{
+                      height: 18,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 6,
+                      overflow: "hidden",
+                    }}
+                  >
+                    <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted, flexShrink: 1, minWidth: 0, ...TABULAR_NUMS }}>
+                      {activePointReadout.outputText}
+                    </Text>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                      {activePointReadout.compacted ? (
+                        <View
+                          style={{
+                            height: 16,
+                            justifyContent: "center",
+                            paddingHorizontal: 5,
+                            borderRadius: 4,
+                            backgroundColor: withAlpha("#f59e0b", 0.18),
+                          }}
+                        >
+                          <Text numberOfLines={1} style={{ fontSize: 10, lineHeight: 12, fontWeight: "700", color: hoveredCompactionColor }}>
+                            压缩
+                          </Text>
+                        </View>
+                      ) : null}
+                      {activePoint.retries > 0 ? (
+                        <View
+                          style={{
+                            height: 16,
+                            justifyContent: "center",
+                            paddingHorizontal: 5,
+                            borderRadius: 4,
+                            backgroundColor: withAlpha(colors.statusWarning, 0.16),
+                          }}
+                        >
+                          <Text numberOfLines={1} style={{ fontSize: 10, lineHeight: 12, color: colors.statusWarning, ...TABULAR_NUMS }}>
+                            重试×{activePoint.retries}
+                          </Text>
+                        </View>
+                      ) : null}
+                      {activePoint.effort ? (
+                        <View
+                          style={{
+                            height: 16,
+                            justifyContent: "center",
+                            paddingHorizontal: 5,
+                            borderRadius: 4,
+                            backgroundColor: withAlpha(
+                              effortToneColor(activePoint.effort, colors.foregroundMuted, colors.accent),
+                              0.16,
+                            ),
+                          }}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              fontSize: 10,
+                              lineHeight: 12,
+                              fontWeight: "700",
+                              color: effortToneColor(activePoint.effort, colors.foregroundMuted, colors.accent),
+                            }}
+                          >
+                            {formatEffortLabel(activePoint.effort)}
+                          </Text>
+                        </View>
+                      ) : null}
+                      {activePoint.tpsMode != null ? (
+                        <View
+                          style={{
+                            height: 16,
+                            justifyContent: "center",
+                            paddingHorizontal: 6,
+                            borderRadius: 4,
+                            backgroundColor: withAlpha(colors.foregroundMuted, 0.16),
+                          }}
+                        >
+                          <Text numberOfLines={1} style={{ fontSize: 10, lineHeight: 12, fontWeight: "600", color: colors.foreground }}>
+                            {activePoint.tpsMode === "whole" ? "整包" : "流式"}
+                          </Text>
+                        </View>
+                      ) : null}
                     </View>
-                  ) : null}
-                  {activePoint.effort ? (
-                    <View
-                      style={{
-                        paddingHorizontal: 5,
-                        paddingVertical: 1.5,
-                        borderRadius: 4,
-                        backgroundColor: withAlpha(
-                          effortToneColor(activePoint.effort, colors.foregroundMuted, colors.accent),
-                          0.16,
-                        ),
-                      }}
-                    >
-                      <Text
-                        style={{
-                          fontSize: 10,
-                          fontWeight: "700",
-                          color: effortToneColor(activePoint.effort, colors.foregroundMuted, colors.accent),
-                        }}
-                      >
-                        {formatEffortLabel(activePoint.effort)}
-                      </Text>
-                    </View>
-                  ) : null}
-                  {activePoint.tpsMode != null ? (
-                    <View
-                      style={{
-                        paddingHorizontal: 6,
-                        paddingVertical: 1.5,
-                        borderRadius: 4,
-                        backgroundColor: withAlpha(colors.foregroundMuted, 0.16),
-                      }}
-                    >
-                      <Text style={{ fontSize: 10, fontWeight: "600", color: colors.foreground }}>
-                        {activePoint.tpsMode === "whole" ? "整包" : "流式"}
-                      </Text>
-                    </View>
-                  ) : null}
-                </View>
-              </View>
-            ) : null}
+                  </View>
+                </>
+              ) : null}
+            </View>
           </View>
         ) : null}
 

@@ -599,11 +599,11 @@ describe("pricing & formatting", () => {
           { selected: false },
         ),
         {
-          indexText: null,
+          indexText: "#12",
           outputText: "输出 3.3k",
           ttftText: "TTFT 1.2秒",
-          speedText: null,
-          cacheText: null,
+          speedText: "137.6 tok/s",
+          cacheText: "缓存 92.1%",
           compacted: true,
         },
       );
