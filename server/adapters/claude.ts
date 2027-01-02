@@ -18,6 +18,7 @@ interface ClaudeIncrementalState {
   stepCount: number;
   toolCount: number;
   compactionCount: number;
+  pendingCompacted: boolean;
   currentModel: string;
   lastTriggerMs: number | null;
   lineSeq: number;
@@ -118,6 +119,7 @@ function parseClaudeSessionFile(filePath: string, fallbackModel: string): Claude
       stepCount: 0,
       toolCount: 0,
       compactionCount: 0,
+      pendingCompacted: false,
       currentModel: "",
       lastTriggerMs: null,
       lineSeq: 0,
@@ -144,6 +146,7 @@ function parseClaudeSessionFile(filePath: string, fallbackModel: string): Claude
 
       if (type === "system" && entry.subtype === "compact_boundary") {
         state.compactionCount += 1;
+        state.pendingCompacted = true;
         return;
       }
 
@@ -193,6 +196,10 @@ function parseClaudeSessionFile(filePath: string, fallbackModel: string): Claude
       const firstTs = existing ? (existing.firstTs ?? ts) : ts;
       const lastTs = ts ?? existing?.lastTs ?? null;
       const triggerBefore = existing ? existing.triggerBeforeStartMs : state.lastTriggerMs;
+      const compacted = existing ? Boolean(existing.gen.compacted) : state.pendingCompacted;
+      if (!existing && state.pendingCompacted) {
+        state.pendingCompacted = false;
+      }
 
       if (!existing || score >= existing.score) {
         state.assistants.set(msgKey, {
@@ -209,6 +216,7 @@ function parseClaudeSessionFile(filePath: string, fallbackModel: string): Claude
             cacheReadTokens: cacheRead,
             outputTokens: output,
             status: entry.isApiErrorMessage ? "error" : "success",
+            compacted,
           },
         });
       } else {

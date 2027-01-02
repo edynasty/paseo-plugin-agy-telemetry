@@ -47,6 +47,7 @@ export function ThroughputCacheChart({
   avgTps,
   selectedIndex,
   onSelectIndex,
+  onPan,
   height = 84,
 }: {
   theme: PluginTheme;
@@ -54,11 +55,13 @@ export function ThroughputCacheChart({
   avgTps: number | null;
   selectedIndex: number | null;
   onSelectIndex: (index: number | null) => void;
+  onPan?: (direction: -1 | 1) => void;
   height?: number;
 }) {
   const [nativeWidth, setNativeWidth] = useState(260);
   const speedColor = "#3b82f6";
   const cacheColor = "#84cc16";
+  const compactionColor = "#f59e0b";
 
   if (Platform.OS === "web") {
     return (
@@ -71,11 +74,13 @@ export function ThroughputCacheChart({
           avgTps={avgTps}
           speedColor={speedColor}
           cacheColor={cacheColor}
+          compactionColor={compactionColor}
           mutedColor={theme.colors.foregroundMuted}
           width={nativeWidth > 0 ? nativeWidth : 280}
           height={height}
           selectedIndex={selectedIndex}
           onSelectIndex={onSelectIndex}
+          onPan={onPan}
         />
       </View>
     );
@@ -143,6 +148,35 @@ export function ThroughputCacheChart({
           </View>
         );
       })}
+      {points.map((p, i) =>
+        p.compacted ? (
+          <View key={`compact-${i}`} pointerEvents="none" style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}>
+            <View
+              style={{
+                position: "absolute",
+                left: xOf(i),
+                top: padY - 2,
+                height: h + 2,
+                width: 1,
+                borderLeftWidth: 1,
+                borderStyle: "dashed",
+                borderColor: withAlpha(compactionColor, selectedIndex === i ? 0.65 : 0.35),
+              }}
+            />
+            <View
+              style={{
+                position: "absolute",
+                left: xOf(i) - 3,
+                top: padY + h - 3,
+                width: 6,
+                height: 6,
+                borderRadius: 3,
+                backgroundColor: compactionColor,
+              }}
+            />
+          </View>
+        ) : null,
+      )}
       {selectedIndex != null && activeIdx >= 0 ? (
         <View
           style={{

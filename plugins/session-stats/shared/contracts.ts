@@ -3,6 +3,8 @@ import { z } from "zod";
 import { SUPPORTED_CURRENCIES } from "./format";
 
 export const TELEMETRY_AGENT_ID_METADATA_KEY = "paseo-telemetry.agentId";
+export const MAX_SESSION_CHART_POINTS = 200;
+export const DEFAULT_CHART_WINDOW_SIZE = 14;
 
 export const TIME_RANGE_KEYS = [
   "24h",
@@ -110,6 +112,7 @@ export const SessionChartPointSchema = z.object({
   routingBadge: z.string(),
   variantSwitched: z.boolean(),
   effort: z.string().default(""),
+  compacted: z.boolean().default(false),
 });
 export type SessionChartPoint = z.infer<typeof SessionChartPointSchema>;
 

@@ -58,6 +58,7 @@ import {
 } from "../shared/analytics-math";
 import {
   formatProviderDisplayName,
+  MAX_SESSION_CHART_POINTS,
   SessionTelemetrySnapshotSchema,
   type RequestEventRow,
   type SessionTelemetrySnapshot,
@@ -72,8 +73,14 @@ import {
   formatSpeedTriggerLabel,
   formatSpeedTriggerTitle,
   formatTokens,
+  resolveChartWindow,
+  stepChartWindow,
 } from "../shared/format";
-import { formatChartPointReadout as formatSessionStatsChartPointReadout } from "../plugins/session-stats/shared/format";
+import {
+  formatChartPointReadout as formatSessionStatsChartPointReadout,
+  resolveChartWindow as resolveSessionStatsChartWindow,
+  stepChartWindow as stepSessionStatsChartWindow,
+} from "../plugins/session-stats/shared/format";
 import { estimateCacheSavingsUsd, estimateCost, resolveActiveRate } from "../shared/pricing";
 
 // ---------------------------------------------------------------------------
@@ -524,18 +531,20 @@ describe("pricing & formatting", () => {
     );
   });
 
-  it("formats chart point readout with cache hit rate when cursor line is active", () => {
+  it("formats chart point readout with cache hit rate, index, and compaction state", () => {
     for (const formatter of [formatChartPointReadout, formatSessionStatsChartPointReadout]) {
       assert.deepEqual(
         formatter(
-          { outputTokens: 3300, ttftMs: 1200, tps: 137.6, cacheHitPct: 92.1 },
+          { idx: 11, outputTokens: 3300, ttftMs: 1200, tps: 137.6, cacheHitPct: 92.1, compacted: true },
           { selected: true, tokenUnit: "kmb" },
         ),
         {
+          indexText: "#12",
           outputText: "输出 3.3k",
           ttftText: "TTFT 1.2秒",
           speedText: "137.6 tok/s",
           cacheText: "缓存 92.1%",
+          compacted: true,
         },
       );
 
@@ -545,51 +554,119 @@ describe("pricing & formatting", () => {
           { selected: true, tokenUnit: "wan" },
         ),
         {
+          indexText: null,
           outputText: "输出 1.2万",
           ttftText: null,
           speedText: "98.4 tok/s",
           cacheText: "缓存 0.0%",
+          compacted: false,
         },
       );
 
       assert.deepEqual(
         formatter(
-          { outputTokens: 800, ttftMs: 0, tps: null, cacheHitPct: 84.5 },
+          { idx: 3, outputTokens: 800, ttftMs: 0, tps: null, cacheHitPct: 84.5 },
           { selected: true },
         ),
         {
+          indexText: "#4",
           outputText: "输出 800",
           ttftText: null,
           speedText: null,
           cacheText: "缓存 84.5%",
+          compacted: false,
         },
       );
 
       assert.deepEqual(
         formatter(
-          { outputTokens: 3300, ttftMs: 1200, tps: 137.6, cacheHitPct: null },
+          { idx: 7, outputTokens: 3300, ttftMs: 1200, tps: 137.6, cacheHitPct: null },
           { selected: true },
         ),
         {
+          indexText: "#8",
           outputText: "输出 3.3k",
           ttftText: "TTFT 1.2秒",
           speedText: "137.6 tok/s",
           cacheText: null,
+          compacted: false,
         },
       );
 
       assert.deepEqual(
         formatter(
-          { outputTokens: 3300, ttftMs: 1200, tps: 137.6, cacheHitPct: 92.1 },
+          { idx: 11, outputTokens: 3300, ttftMs: 1200, tps: 137.6, cacheHitPct: 92.1, compacted: true },
           { selected: false },
         ),
         {
+          indexText: null,
           outputText: "输出 3.3k",
           ttftText: "TTFT 1.2秒",
           speedText: null,
           cacheText: null,
+          compacted: true,
         },
       );
+    }
+  });
+
+  it("computes and steps sliding chart windows for browsing earlier session history", () => {
+    for (const [resolveWin, stepWin] of [
+      [resolveChartWindow, stepChartWindow],
+      [resolveSessionStatsChartWindow, stepSessionStatsChartWindow],
+    ] as const) {
+      // Short series (<= 14): no navigation needed
+      assert.deepEqual(resolveWin(10, 14, null), {
+        start: 0,
+        end: 10,
+        canGoBack: false,
+        canGoForward: false,
+        isAtLatest: true,
+      });
+
+      // 31 points, default pinned to latest (indices 17..31)
+      assert.deepEqual(resolveWin(31, 14, null), {
+        start: 17,
+        end: 31,
+        canGoBack: true,
+        canGoForward: false,
+        isAtLatest: true,
+      });
+
+      // Step backward by 7: null -> 10 -> 3 -> 0
+      const s1 = stepWin(31, 14, null, -1, 7);
+      assert.equal(s1, 10);
+      assert.deepEqual(resolveWin(31, 14, s1), {
+        start: 10,
+        end: 24,
+        canGoBack: true,
+        canGoForward: true,
+        isAtLatest: false,
+      });
+
+      const s2 = stepWin(31, 14, s1, -1, 7);
+      assert.equal(s2, 3);
+      const s3 = stepWin(31, 14, s2, -1, 7);
+      assert.equal(s3, 0);
+      assert.deepEqual(resolveWin(31, 14, s3), {
+        start: 0,
+        end: 14,
+        canGoBack: false,
+        canGoForward: true,
+        isAtLatest: false,
+      });
+
+      // Stepping forward from 10 by 7 reaches maxStart=17 and snaps back to null (latest)
+      assert.equal(stepWin(31, 14, 10, 1, 7), null);
+
+      // New live points arriving while pinned keep the viewport anchored on the same earlier indices
+      assert.deepEqual(resolveWin(36, 14, 10), {
+        start: 10,
+        end: 24,
+        canGoBack: true,
+        canGoForward: true,
+        isAtLatest: false,
+      });
     }
   });
 });
@@ -3490,6 +3567,10 @@ describe("multi-provider formatters, pricing & adapters", () => {
       assert.equal(snap1.context?.usedTokens, 50_000);
       assert.equal(snap1.context?.maxTokens, 320_000);
       assert.equal(snap1.context?.compactionCount, 1);
+      assert.deepEqual(
+        snap1.recentSeries.map((p) => p.compacted),
+        [false, false, true],
+      );
       assert.deepEqual(snap1.subagents, {
         count: 1,
         requests: 2,
@@ -3650,6 +3731,257 @@ describe("multi-provider formatters, pricing & adapters", () => {
       }
     } finally {
       clearLumenCortexCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("retains extended history up to MAX_SESSION_CHART_POINTS and preserves per-point compaction markers", () => {
+    const t0 = Date.parse("2026-12-28T10:00:00.000Z");
+    const gens30 = Array.from({ length: 30 }, (_, i) => ({
+      id: `g-${i}`,
+      timestampMs: t0 + i * 10_000,
+      requestedModel: "claude-sonnet-4-6",
+      responseModel: "claude-sonnet-4-6",
+      inputTokens: 1000,
+      cacheReadTokens: 9000,
+      outputTokens: 500,
+      durationMs: 5000,
+      compacted: i === 5 || i === 22,
+    }));
+
+    const snap30 = buildProviderTelemetrySnapshot({
+      agentId: "agent-history-30",
+      conversationId: "conv-history-30",
+      provider: "claude",
+      source: "claude",
+      telemetryTier: "standard",
+      turnCount: 30,
+      stepCount: 30,
+      toolCount: 0,
+      toolTimeMs: null,
+      compactionCount: 2,
+      generations: gens30,
+      pricingMode: "promo",
+    });
+
+    assert.equal(snap30.recentSeries.length, 30);
+    assert.equal(snap30.recentSeries[0].idx, 0);
+    assert.equal(snap30.recentSeries[29].idx, 29);
+    assert.equal(snap30.recentSeries[5].compacted, true);
+    assert.equal(snap30.recentSeries[22].compacted, true);
+    assert.equal(snap30.recentSeries[6].compacted, false);
+
+    // Long session > MAX_SESSION_CHART_POINTS keeps the latest window with true global idx
+    const gens240 = Array.from({ length: 240 }, (_, i) => ({
+      id: `g240-${i}`,
+      timestampMs: t0 + i * 5000,
+      requestedModel: "claude-sonnet-4-6",
+      responseModel: "claude-sonnet-4-6",
+      inputTokens: 500,
+      cacheReadTokens: 4500,
+      outputTokens: 300,
+      durationMs: 3000,
+      compacted: i === 180,
+    }));
+    const snap240 = buildProviderTelemetrySnapshot({
+      agentId: "agent-history-240",
+      conversationId: "conv-history-240",
+      provider: "claude",
+      source: "claude",
+      telemetryTier: "standard",
+      turnCount: 240,
+      stepCount: 240,
+      toolCount: 0,
+      toolTimeMs: null,
+      compactionCount: 1,
+      generations: gens240,
+      pricingMode: "promo",
+    });
+
+    assert.equal(snap240.recentSeries.length, MAX_SESSION_CHART_POINTS);
+    assert.equal(snap240.recentSeries[0].idx, 240 - MAX_SESSION_CHART_POINTS);
+    assert.equal(snap240.recentSeries[snap240.recentSeries.length - 1].idx, 239);
+    const compactedPoint = snap240.recentSeries.find((p) => p.compacted);
+    assert.equal(compactedPoint?.idx, 180);
+  });
+
+  it("tags the exact post-compaction generation in Claude, Codex, and OMP adapters", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-compact-markers-"));
+    try {
+      // Claude JSONL: compact_boundary marks only the next assistant generation
+      const claudeDir = join(dir, "claude", "proj");
+      mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        join(claudeDir, "claude-sess-1.jsonl"),
+        [
+          JSON.stringify({
+            type: "user",
+            timestamp: "2026-12-28T10:00:00.000Z",
+            message: { role: "user", content: "step 1" },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            timestamp: "2026-12-28T10:00:05.000Z",
+            message: {
+              id: "m1",
+              model: "claude-sonnet-4-6",
+              content: [{ type: "text", text: "ok 1" }],
+              stop_reason: "end_turn",
+              usage: { input_tokens: 1000, cache_read_input_tokens: 9000, output_tokens: 200 },
+            },
+          }),
+          JSON.stringify({ type: "system", subtype: "compact_boundary", timestamp: "2026-12-28T10:00:08.000Z" }),
+          JSON.stringify({
+            type: "assistant",
+            timestamp: "2026-12-28T10:00:12.000Z",
+            message: {
+              id: "m2",
+              model: "claude-sonnet-4-6",
+              content: [{ type: "text", text: "ok 2" }],
+              stop_reason: "end_turn",
+              usage: { input_tokens: 2000, cache_read_input_tokens: 0, output_tokens: 300 },
+            },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            timestamp: "2026-12-28T10:00:18.000Z",
+            message: {
+              id: "m3",
+              model: "claude-sonnet-4-6",
+              content: [{ type: "text", text: "ok 3" }],
+              stop_reason: "end_turn",
+              usage: { input_tokens: 500, cache_read_input_tokens: 2000, output_tokens: 250 },
+            },
+          }),
+        ].join("\n"),
+      );
+      clearClaudeCache();
+      const claudeSnap = readClaudeSessionTelemetry({
+        agentId: "claude-a1",
+        sessionId: "claude-sess-1",
+        nativeHandle: null,
+        model: "claude-sonnet-4-6",
+        pricingMode: "promo",
+        searchDirs: [join(dir, "claude")],
+      });
+      assert.ok(claudeSnap);
+      assert.deepEqual(
+        claudeSnap.recentSeries.map((p) => p.compacted),
+        [false, true, false],
+      );
+
+      // Codex JSONL: compacted entry marks only the next generation
+      const codexDir = join(dir, "codex");
+      mkdirSync(codexDir, { recursive: true });
+      writeFileSync(
+        join(codexDir, "rollout-codex-sess-1.jsonl"),
+        [
+          JSON.stringify({ type: "session_meta", timestamp: "2026-12-28T10:00:00.000Z", payload: { model: "gpt-5.4" } }),
+          JSON.stringify({
+            type: "token_usage_record",
+            timestamp: "2026-12-28T10:00:05.000Z",
+            payload: {
+              response_id: "r1",
+              model: "gpt-5.4",
+              usage: { input_tokens: 10000, cached_input_tokens: 8000, output_tokens: 200, total_tokens: 10200 },
+            },
+          }),
+          JSON.stringify({ type: "compacted", timestamp: "2026-12-28T10:00:08.000Z" }),
+          JSON.stringify({
+            type: "token_usage_record",
+            timestamp: "2026-12-28T10:00:12.000Z",
+            payload: {
+              response_id: "r2",
+              model: "gpt-5.4",
+              usage: { input_tokens: 4000, cached_input_tokens: 0, output_tokens: 300, total_tokens: 4300 },
+            },
+          }),
+          JSON.stringify({
+            type: "token_usage_record",
+            timestamp: "2026-12-28T10:00:18.000Z",
+            payload: {
+              response_id: "r3",
+              model: "gpt-5.4",
+              usage: { input_tokens: 4500, cached_input_tokens: 4000, output_tokens: 250, total_tokens: 4750 },
+            },
+          }),
+        ].join("\n"),
+      );
+      clearCodexCache();
+      const codexSnap = readCodexSessionTelemetry({
+        agentId: "codex-a1",
+        threadId: "codex-sess-1",
+        model: "gpt-5.4",
+        pricingMode: "promo",
+        sessionsDirs: [codexDir],
+      });
+      assert.ok(codexSnap);
+      assert.deepEqual(
+        codexSnap.recentSeries.map((p) => p.compacted),
+        [false, true, false],
+      );
+
+      // OMP JSONL: compaction entry marks only the next assistant generation
+      const ompDir = join(dir, "omp", "proj");
+      mkdirSync(ompDir, { recursive: true });
+      writeFileSync(
+        join(ompDir, "omp-sess-1.jsonl"),
+        [
+          JSON.stringify({
+            type: "message",
+            id: "o1",
+            timestamp: "2026-12-28T10:00:05.000Z",
+            message: {
+              role: "assistant",
+              model: "claude-sonnet-4-6",
+              duration: 2000,
+              usage: { input: 1000, cacheRead: 9000, output: 200 },
+            },
+          }),
+          JSON.stringify({ type: "compaction", timestamp: "2026-12-28T10:00:08.000Z" }),
+          JSON.stringify({
+            type: "message",
+            id: "o2",
+            timestamp: "2026-12-28T10:00:12.000Z",
+            message: {
+              role: "assistant",
+              model: "claude-sonnet-4-6",
+              duration: 3000,
+              usage: { input: 3000, cacheRead: 0, output: 300 },
+            },
+          }),
+          JSON.stringify({
+            type: "message",
+            id: "o3",
+            timestamp: "2026-12-28T10:00:18.000Z",
+            message: {
+              role: "assistant",
+              model: "claude-sonnet-4-6",
+              duration: 2500,
+              usage: { input: 500, cacheRead: 3000, output: 250 },
+            },
+          }),
+        ].join("\n"),
+      );
+      clearOmpCache();
+      const ompSnap = readOmpSessionTelemetry({
+        agentId: "omp-a1",
+        sessionId: "omp-sess-1",
+        nativeHandle: null,
+        provider: "omp",
+        model: "claude-sonnet-4-6",
+        pricingMode: "promo",
+        sessionsDir: join(dir, "omp"),
+      });
+      assert.ok(ompSnap);
+      assert.deepEqual(
+        ompSnap.recentSeries.map((p) => p.compacted),
+        [false, true, false],
+      );
+    } finally {
+      clearClaudeCache();
+      clearCodexCache();
+      clearOmpCache();
       rmSync(dir, { recursive: true, force: true });
     }
   });

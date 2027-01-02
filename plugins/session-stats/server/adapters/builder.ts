@@ -10,6 +10,7 @@ import {
 } from "../../shared/analytics-math";
 import {
   formatProviderDisplayName,
+  MAX_SESSION_CHART_POINTS,
   type ContextBreakdown,
   type ContextCategory,
   type RequestEventRow,
@@ -46,6 +47,7 @@ export interface NormalizedGeneration {
   contextUsedTokens?: number | null;
   contextMaxTokens?: number | null;
   effort?: string;
+  compacted?: boolean;
 }
 
 export interface ProviderSessionData {
@@ -570,7 +572,7 @@ export function buildProviderTelemetrySnapshot(data: ProviderSessionData): Sessi
       streamStall: false,
       retries,
       retryErrors: [],
-      compacted: false,
+      compacted: Boolean(gen.compacted),
       tps,
       tpsMode,
       ttftMs: gen.ttftMs ?? null,
@@ -614,9 +616,10 @@ export function buildProviderTelemetrySnapshot(data: ProviderSessionData): Sessi
   const recentCandidates = syntheticRows.filter(
     (ev) => ev.tps != null || ev.outputTokens > 0 || ev.cacheHitPct != null,
   );
-  const tail14 = recentCandidates.slice(-14);
-  const recentSeries: SessionChartPoint[] = tail14.map((ev, index) => ({
-    idx: index,
+  const seriesStartIdx = Math.max(0, recentCandidates.length - MAX_SESSION_CHART_POINTS);
+  const windowRows = recentCandidates.slice(seriesStartIdx);
+  const recentSeries: SessionChartPoint[] = windowRows.map((ev, index) => ({
+    idx: seriesStartIdx + index,
     timestampMs: ev.timestampMs,
     tps: ev.tps,
     tpsMode: ev.tpsMode,
@@ -632,6 +635,7 @@ export function buildProviderTelemetrySnapshot(data: ProviderSessionData): Sessi
     routingBadge: ev.routingBadge,
     variantSwitched: ev.variantSwitched,
     effort: ev.effort,
+    compacted: ev.compacted,
   }));
 
   const lastGen = data.generations[data.generations.length - 1] ?? null;

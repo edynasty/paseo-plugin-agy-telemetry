@@ -518,10 +518,18 @@ function queryLumenCortexParsedSession(
     }
 
     // 3. Per-request effort & compaction from request_envelopes
+    interface CompactionAnchor {
+      requestId: string | null;
+      step: number | null;
+      atMs: number | null;
+      sequence: number | null;
+    }
     const envelopeByRequestId = new Map<
       string,
       { effort: string; durationMs: number | null; purpose: string; step: number | null }
     >();
+    const compactionAnchors: CompactionAnchor[] = [];
+    const compactionAnchorByReqId = new Map<string, CompactionAnchor>();
     const effortByStep = new Map<number, string>();
     let latestEffort = "";
     let compactionCount = 0;
@@ -542,7 +550,19 @@ function queryLumenCortexParsedSession(
       for (const er of envRows) {
         const purpose = String(er.purpose || "main").trim().toLowerCase();
         const isMainPurpose = !purpose || purpose === "main";
-        if (purpose === "compaction") compactionCount += 1;
+        const sMs = parseIsoOrEpochMs(er.created_at);
+        const eMs = parseIsoOrEpochMs(er.updated_at);
+        if (purpose === "compaction") {
+          compactionCount += 1;
+          const anchor: CompactionAnchor = {
+            requestId: er.request_id || null,
+            step: typeof er.step === "number" && Number.isFinite(er.step) ? er.step : null,
+            atMs: eMs ?? sMs,
+            sequence: null,
+          };
+          compactionAnchors.push(anchor);
+          if (anchor.requestId) compactionAnchorByReqId.set(anchor.requestId, anchor);
+        }
         const eff = parseEffortJson(er.effort_json);
         if (eff && isMainPurpose) {
           latestEffort = eff;
@@ -550,8 +570,6 @@ function queryLumenCortexParsedSession(
             effortByStep.set(er.step, eff);
           }
         }
-        const sMs = parseIsoOrEpochMs(er.created_at);
-        const eMs = parseIsoOrEpochMs(er.updated_at);
         const dur =
           sMs != null && eMs != null && eMs > sMs && eMs - sMs <= 3_600_000 ? eMs - sMs : null;
         if (dur != null && isMainPurpose) envelopeDurationSum += dur;
@@ -611,9 +629,28 @@ function queryLumenCortexParsedSession(
             (typeof parsed.correlationId === "string" && parsed.correlationId.trim()) ||
             null;
           const purpose = String(data.purpose || "main").trim().toLowerCase();
-          if (purpose === "compaction" && reqId && !envelopeByRequestId.has(reqId) && !seenCompactionIds.has(reqId)) {
-            seenCompactionIds.add(reqId);
-            compactionCount += 1;
+          if (purpose === "compaction") {
+            const existingAnchor = reqId ? compactionAnchorByReqId.get(reqId) : undefined;
+            if (existingAnchor) {
+              existingAnchor.sequence = er.sequence;
+              if (atMs != null) existingAnchor.atMs = atMs;
+              if (stepNum != null) existingAnchor.step = stepNum;
+            } else {
+              if (reqId && !envelopeByRequestId.has(reqId) && !seenCompactionIds.has(reqId)) {
+                seenCompactionIds.add(reqId);
+                compactionCount += 1;
+              } else if (!reqId) {
+                compactionCount += 1;
+              }
+              const anchor: CompactionAnchor = {
+                requestId: reqId,
+                step: stepNum,
+                atMs,
+                sequence: er.sequence,
+              };
+              compactionAnchors.push(anchor);
+              if (reqId) compactionAnchorByReqId.set(reqId, anchor);
+            }
           }
           const m =
             String(data.modelRef || "").trim() ||
@@ -766,6 +803,19 @@ function queryLumenCortexParsedSession(
       let meteredOut = 0;
       let meteredThink = 0;
 
+      const inlineCompactionReqIds = new Set(
+        withUsage.filter((c) => c.purpose === "compaction" && c.requestId).map((c) => c.requestId!),
+      );
+      const inlineCompactionSeqs = new Set(
+        withUsage.filter((c) => c.purpose === "compaction").map((c) => c.sequence),
+      );
+      const pendingCompactionAnchors = compactionAnchors.filter(
+        (a) =>
+          !(a.requestId && inlineCompactionReqIds.has(a.requestId)) &&
+          !(a.sequence != null && inlineCompactionSeqs.has(a.sequence)),
+      );
+      const consumedAnchorIdx = new Set<number>();
+
       const perStepGens: NormalizedGeneration[] = withUsage.map((c) => {
         const u = c.usage!;
         meteredIn += u.inputTokens;
@@ -785,6 +835,22 @@ function queryLumenCortexParsedSession(
         const ctxUsed = u.promptTokens > 0 ? u.promptTokens : stepInfo?.promptTokens ?? null;
         const ctxMax = stepInfo?.contextLimit ?? latestContextLimit ?? null;
 
+        let compacted = c.purpose === "compaction";
+        if (!compacted && pendingCompactionAnchors.length > 0) {
+          for (let ai = 0; ai < pendingCompactionAnchors.length; ai += 1) {
+            if (consumedAnchorIdx.has(ai)) continue;
+            const a = pendingCompactionAnchors[ai];
+            const matches =
+              (a.sequence != null && a.sequence < c.sequence) ||
+              (a.atMs != null && c.atMs != null && a.atMs <= c.atMs) ||
+              (a.atMs == null && a.step != null && c.step != null && a.step <= c.step);
+            if (matches) {
+              compacted = true;
+              consumedAnchorIdx.add(ai);
+            }
+          }
+        }
+
         return {
           id: c.id,
           timestampMs: c.atMs,
@@ -799,6 +865,7 @@ function queryLumenCortexParsedSession(
           status: c.discarded ? "error" : "success",
           error: c.discarded || "",
           effort,
+          compacted,
           contextUsedTokens: ctxUsed,
           contextMaxTokens: ctxMax,
         };

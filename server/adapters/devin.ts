@@ -20,6 +20,7 @@ interface DevinParsedSession {
   turnCount: number;
   stepCount: number;
   toolCount: number;
+  compactionCount: number;
   subagentCount: number;
   generations: NormalizedGeneration[];
 }
@@ -148,6 +149,7 @@ function queryDevinParsedSession(
         requestedModel: sessionModel || responseModel,
         responseModel,
         effort,
+        compacted: isCompactor,
         inputTokens: inTok + cacheCreate,
         cacheReadTokens: cacheRead,
         outputTokens: outTok,
@@ -168,6 +170,7 @@ function queryDevinParsedSession(
     }
 
     const generations = [...assistantByKey.values()].map((item) => item.gen);
+    const compactionCount = generations.filter((g) => g.compacted).length;
     const turnCount = explicitUserIds.size > 0 ? explicitUserIds.size : allUserIds.size;
 
     const parsed: DevinParsedSession = {
@@ -175,6 +178,7 @@ function queryDevinParsedSession(
       turnCount,
       stepCount: distinctStepIds.size || rows.length,
       toolCount: toolStateCount > 0 ? toolStateCount : fallbackToolIds.size,
+      compactionCount,
       subagentCount,
       generations,
     };
@@ -217,6 +221,7 @@ export function readDevinSessionTelemetry(input: {
     stepCount: parsed.stepCount,
     toolCount: parsed.toolCount,
     toolTimeMs: null,
+    compactionCount: parsed.compactionCount,
     subagents:
       parsed.subagentCount > 0
         ? {

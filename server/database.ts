@@ -1167,6 +1167,24 @@ export function parseOpenConversationDatabase(
 
     rawEvents.sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0) || (a.stepIndex ?? 0) - (b.stepIndex ?? 0));
 
+    // Mark the first generation after each compaction checkpoint step.
+    if (checkpointSteps.length > 0) {
+      const sortedCompactionSteps = [...new Set(checkpointSteps)].sort((a, b) => a - b);
+      const genEventsByStep = rawEvents
+        .filter((ev) => ev.kind === "generation" && ev.stepIndex != null)
+        .sort((a, b) => (a.stepIndex ?? 0) - (b.stepIndex ?? 0));
+      let csIdx = 0;
+      for (const ev of genEventsByStep) {
+        const step = ev.stepIndex!;
+        let hadCompactionBefore = false;
+        while (csIdx < sortedCompactionSteps.length && sortedCompactionSteps[csIdx] < step) {
+          hadCompactionBefore = true;
+          csIdx += 1;
+        }
+        ev.compacted = hadCompactionBefore;
+      }
+    }
+
     // Annotate within-conversation cache anomalies & routing switches.
     const anomalies = annotateCacheAnomalies(rawEvents);
     const switches = annotateModelRoutingSwitches(rawEvents);

@@ -307,18 +307,22 @@ export function formatComposerActionLabel(
 }
 
 export interface ChartPointReadout {
+  indexText: string | null;
   outputText: string;
   ttftText: string | null;
   speedText: string | null;
   cacheText: string | null;
+  compacted: boolean;
 }
 
 export function formatChartPointReadout(
   point: {
+    idx?: number | null;
     outputTokens: number;
     ttftMs: number | null;
     tps: number | null;
     cacheHitPct: number | null;
+    compacted?: boolean;
   },
   options: {
     selected: boolean;
@@ -326,6 +330,10 @@ export function formatChartPointReadout(
   },
 ): ChartPointReadout {
   const tokenUnit = options.tokenUnit ?? "kmb";
+  const indexText =
+    options.selected && typeof point.idx === "number" && Number.isFinite(point.idx) && point.idx >= 0
+      ? `#${Math.floor(point.idx) + 1}`
+      : null;
   const outputText = `输出 ${formatTokens(point.outputTokens, tokenUnit)}`;
   const ttftText =
     typeof point.ttftMs === "number" && Number.isFinite(point.ttftMs) && point.ttftMs > 0
@@ -339,5 +347,73 @@ export function formatChartPointReadout(
     options.selected && typeof point.cacheHitPct === "number" && Number.isFinite(point.cacheHitPct)
       ? `缓存 ${formatPercent(point.cacheHitPct)}`
       : null;
-  return { outputText, ttftText, speedText, cacheText };
+  return {
+    indexText,
+    outputText,
+    ttftText,
+    speedText,
+    cacheText,
+    compacted: Boolean(point.compacted),
+  };
+}
+
+export interface ChartWindowState {
+  start: number;
+  end: number;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  isAtLatest: boolean;
+}
+
+export function resolveChartWindow(
+  total: number,
+  windowSize: number,
+  pinnedStart: number | null,
+): ChartWindowState {
+  const safeTotal = Math.max(0, Math.floor(total));
+  const safeSize = Math.max(1, Math.floor(windowSize));
+  if (safeTotal <= safeSize) {
+    return {
+      start: 0,
+      end: safeTotal,
+      canGoBack: false,
+      canGoForward: false,
+      isAtLatest: true,
+    };
+  }
+  const maxStart = safeTotal - safeSize;
+  const start =
+    pinnedStart == null || !Number.isFinite(pinnedStart)
+      ? maxStart
+      : Math.max(0, Math.min(maxStart, Math.floor(pinnedStart)));
+  const end = start + safeSize;
+  const isAtLatest = start >= maxStart;
+  return {
+    start,
+    end,
+    canGoBack: start > 0,
+    canGoForward: !isAtLatest,
+    isAtLatest,
+  };
+}
+
+export function stepChartWindow(
+  total: number,
+  windowSize: number,
+  pinnedStart: number | null,
+  direction: -1 | 1,
+  stepSize = Math.max(1, Math.floor(windowSize / 2)),
+): number | null {
+  const safeTotal = Math.max(0, Math.floor(total));
+  const safeSize = Math.max(1, Math.floor(windowSize));
+  if (safeTotal <= safeSize) return null;
+  const maxStart = safeTotal - safeSize;
+  const currentStart =
+    pinnedStart == null || !Number.isFinite(pinnedStart)
+      ? maxStart
+      : Math.max(0, Math.min(maxStart, Math.floor(pinnedStart)));
+  const step = Math.max(1, Math.floor(stepSize));
+  const next = currentStart + direction * step;
+  if (next >= maxStart) return null;
+  return Math.max(0, next);
 }

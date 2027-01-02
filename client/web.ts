@@ -1,9 +1,10 @@
-import { createElement, useId, type ReactElement } from "react";
+import { createElement, useId, useRef, type ReactElement } from "react";
 import { Platform } from "react-native";
 
 export interface DualCurveWebPoint {
   tps: number | null;
   cacheHitPct: number | null;
+  compacted?: boolean;
 }
 
 interface ChartPointXY {
@@ -38,6 +39,12 @@ interface PointerLikeEvent {
   currentTarget: RectTarget;
 }
 
+interface WheelLikeEvent {
+  deltaX?: number;
+  deltaY?: number;
+  preventDefault?: () => void;
+}
+
 const el = (tag: string, props: Record<string, unknown>, ...children: unknown[]): ReactElement =>
   createElement(tag as unknown as string, props, ...(children as ReactElement[]));
 
@@ -46,13 +53,16 @@ export function WebThroughputCacheChart(props: {
   avgTps: number | null;
   speedColor: string;
   cacheColor: string;
+  compactionColor?: string;
   mutedColor: string;
   width?: number;
   height?: number;
   selectedIndex: number | null;
   onSelectIndex?: (index: number | null) => void;
+  onPan?: (direction: -1 | 1) => void;
 }): ReactElement | null {
   const uid = useId().replace(/[^a-zA-Z0-9]/g, "");
+  const lastPanAtRef = useRef(0);
   if (Platform.OS !== "web") return null;
 
   const {
@@ -60,11 +70,13 @@ export function WebThroughputCacheChart(props: {
     avgTps,
     speedColor,
     cacheColor,
+    compactionColor = "#f59e0b",
     mutedColor,
     width = 280,
     height = 84,
     selectedIndex,
     onSelectIndex,
+    onPan,
   } = props;
 
   const W = Math.max(120, Math.round(width));
@@ -126,6 +138,22 @@ export function WebThroughputCacheChart(props: {
     onSelectIndex(Math.max(0, Math.min(n - 1, idx)));
   };
 
+  const handleWheel = (e: WheelLikeEvent) => {
+    if (!onPan) return;
+    const dx = Number(e.deltaX ?? 0);
+    const dy = Number(e.deltaY ?? 0);
+    if (Math.abs(dx) < 8 || Math.abs(dx) <= Math.abs(dy)) return;
+    e.preventDefault?.();
+    const nowMs = Date.now();
+    if (nowMs - lastPanAtRef.current < 140) return;
+    lastPanAtRef.current = nowMs;
+    onPan(dx > 0 ? 1 : -1);
+  };
+
+  const compactedIndices = points
+    .map((p, idx) => (p.compacted ? idx : -1))
+    .filter((idx) => idx >= 0);
+
   return el(
     "svg",
     {
@@ -134,6 +162,7 @@ export function WebThroughputCacheChart(props: {
       onMouseMove: pickIndexFromEvent,
       onClick: pickIndexFromEvent,
       onMouseLeave: () => onSelectIndex?.(null),
+      ...(onPan ? { onWheel: handleWheel } : {}),
     },
     el(
       "defs",
@@ -158,6 +187,19 @@ export function WebThroughputCacheChart(props: {
         })
       : null,
     areaPath ? el("path", { d: areaPath, fill: `url(#${gradId})` }) : null,
+    ...compactedIndices.map((idx) =>
+      el("line", {
+        key: `compact-line-${idx}`,
+        x1: xOf(idx),
+        y1: padT - 2,
+        x2: xOf(idx),
+        y2: padT + plotH,
+        stroke: compactionColor,
+        strokeOpacity: selectedIndex === idx ? "0.65" : "0.35",
+        strokeWidth: "1",
+        strokeDasharray: "2 2",
+      }),
+    ),
     cachePath
       ? el("path", {
           d: cachePath,
@@ -190,6 +232,28 @@ export function WebThroughputCacheChart(props: {
           strokeDasharray: "2 3",
         })
       : null,
+    ...compactedIndices.map((idx) => {
+      const isSel = selectedIndex === idx;
+      const cx = xOf(idx);
+      const cy = padT + plotH;
+      return el(
+        "g",
+        { key: `compact-dot-${idx}` },
+        el("circle", {
+          cx,
+          cy,
+          r: isSel ? "5.4" : "4.6",
+          fill: compactionColor,
+          fillOpacity: isSel ? "0.35" : "0.24",
+        }),
+        el("circle", {
+          cx,
+          cy,
+          r: isSel ? "3.2" : "2.7",
+          fill: compactionColor,
+        }),
+      );
+    }),
     activeCache != null
       ? el(
           "g",

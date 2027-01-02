@@ -58,8 +58,8 @@ function queryOpenCodeParsedSession(
     if (!msgRows.length) return null;
 
     const partRows = db
-      .prepare("SELECT data FROM part WHERE session_id = ?")
-      .all(sessionId) as Array<{ data: string }>;
+      .prepare("SELECT message_id, time_created, data FROM part WHERE session_id = ? ORDER BY time_created ASC")
+      .all(sessionId) as Array<{ message_id?: string | null; time_created?: number | null; data: string }>;
 
     const subRow = db
       .prepare("SELECT COUNT(*) AS cnt FROM session WHERE parent_id = ?")
@@ -151,6 +151,8 @@ function queryOpenCodeParsedSession(
     let toolCount = 0;
     let compactionCount = 0;
     const toolIntervals: Array<[number, number]> = [];
+    const genById = new Map<string, NormalizedGeneration>(generations.map((g) => [g.id, g]));
+    const unmatchedCompactionTimes: number[] = [];
 
     for (const partRow of partRows) {
       let p: Record<string, unknown>;
@@ -176,7 +178,19 @@ function queryOpenCodeParsedSession(
         }
       } else if (pType === "compaction") {
         compactionCount += 1;
+        const directGen = partRow.message_id ? genById.get(partRow.message_id) : undefined;
+        if (directGen) {
+          directGen.compacted = true;
+        } else {
+          const partMs = parseIsoOrEpochMs(partRow.time_created);
+          if (partMs != null) unmatchedCompactionTimes.push(partMs);
+        }
       }
+    }
+
+    for (const partMs of unmatchedCompactionTimes) {
+      const nextGen = generations.find((g) => g.timestampMs != null && g.timestampMs >= partMs);
+      if (nextGen) nextGen.compacted = true;
     }
 
     const parsed: OpenCodeParsedSession = {

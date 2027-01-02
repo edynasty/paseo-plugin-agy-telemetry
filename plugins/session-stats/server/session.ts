@@ -11,6 +11,7 @@ import {
 import {
   formatProviderDisplayName,
   isAntigravityProvider,
+  MAX_SESSION_CHART_POINTS,
   TELEMETRY_AGENT_ID_METADATA_KEY,
   type RequestEventRow,
   type SessionChartPoint,
@@ -287,9 +288,10 @@ export function buildSessionTelemetrySnapshot(
   const recentCandidates = decodeEvents.filter(
     (ev) => ev.tps != null || ev.outputTokens > 0 || ev.cacheHitPct != null,
   );
-  const tail14 = recentCandidates.slice(-14);
-  const recentSeries: SessionChartPoint[] = tail14.map((ev, index) => ({
-    idx: index,
+  const seriesStartIdx = Math.max(0, recentCandidates.length - MAX_SESSION_CHART_POINTS);
+  const windowRows = recentCandidates.slice(seriesStartIdx);
+  const recentSeries: SessionChartPoint[] = windowRows.map((ev, index) => ({
+    idx: seriesStartIdx + index,
     timestampMs: ev.timestampMs,
     tps: ev.tps,
     tpsMode: ev.tpsMode,
@@ -305,6 +307,7 @@ export function buildSessionTelemetrySnapshot(
     routingBadge: ev.routingBadge,
     variantSwitched: ev.variantSwitched,
     effort: ev.effort,
+    compacted: ev.compacted,
   }));
 
   const lastPoint = recentSeries[recentSeries.length - 1] ?? null;

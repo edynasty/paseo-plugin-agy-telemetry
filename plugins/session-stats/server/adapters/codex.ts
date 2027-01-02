@@ -22,6 +22,8 @@ interface CodexIncrementalState {
   stepCount: number;
   toolCount: number;
   compactionCount: number;
+  pendingCompactedUsage: boolean;
+  pendingCompactedFallback: boolean;
   currentModel: string;
   currentEffort: string;
   modelContextWindow: number | null;
@@ -95,6 +97,8 @@ function parseCodexSessionFile(filePath: string, fallbackModel: string): CodexIn
       stepCount: 0,
       toolCount: 0,
       compactionCount: 0,
+      pendingCompactedUsage: false,
+      pendingCompactedFallback: false,
       currentModel: "",
       currentEffort: "",
       modelContextWindow: null,
@@ -144,6 +148,8 @@ function parseCodexSessionFile(filePath: string, fallbackModel: string): CodexIn
 
       if (type === "compacted") {
         state.compactionCount += 1;
+        state.pendingCompactedUsage = true;
+        state.pendingCompactedFallback = true;
         return;
       }
 
@@ -215,12 +221,16 @@ function parseCodexSessionFile(filePath: string, fallbackModel: string): CodexIn
               ? ts - state.lastTriggerMs
               : null;
 
+          const compacted = state.pendingCompactedFallback;
+          state.pendingCompactedFallback = false;
+
           state.tokenCountFallbackGens.push({
             id: `tc-${state.tokenCountFallbackGens.length}`,
             timestampMs: ts,
             requestedModel: state.currentModel || fallbackModel || "Unknown",
             responseModel: state.currentModel || fallbackModel || "Unknown",
             effort: state.currentEffort,
+            compacted,
             inputTokens: Math.max(0, rawIn - cacheRead) + cacheWrite,
             cacheReadTokens: cacheRead,
             outputTokens: output,
@@ -263,12 +273,16 @@ function parseCodexSessionFile(filePath: string, fallbackModel: string): CodexIn
             : null;
         if (ts != null) state.lastTriggerMs = ts;
 
+        const compacted = state.pendingCompactedUsage;
+        state.pendingCompactedUsage = false;
+
         state.usageRecordGens.push({
           id: respId || `tur-${state.usageRecordGens.length}`,
           timestampMs: ts,
           requestedModel: recModel,
           responseModel: recModel,
           effort: state.currentEffort,
+          compacted,
           inputTokens: Math.max(0, rawIn - cacheRead) + cacheWrite,
           cacheReadTokens: cacheRead,
           outputTokens: output,

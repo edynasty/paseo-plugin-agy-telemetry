@@ -21,6 +21,7 @@ interface OmpIncrementalState {
   stepCount: number;
   toolCount: number;
   compactionCount: number;
+  pendingCompacted: boolean;
   currentModel: string;
   currentEffort: string;
   lastTriggerMs: number | null;
@@ -106,6 +107,7 @@ function parseOmpSessionFile(filePath: string, fallbackModel: string): OmpIncrem
       stepCount: 0,
       toolCount: 0,
       compactionCount: 0,
+      pendingCompacted: false,
       currentModel: "",
       currentEffort: "",
       lastTriggerMs: null,
@@ -148,6 +150,7 @@ function parseOmpSessionFile(filePath: string, fallbackModel: string): OmpIncrem
 
       if (entryType === "compaction") {
         state.compactionCount += 1;
+        state.pendingCompacted = true;
         return;
       }
       if (entryType === "thinking_level_change") {
@@ -236,12 +239,16 @@ function parseOmpSessionFile(filePath: string, fallbackModel: string): OmpIncrem
         usage?.cost && typeof usage.cost === "object" ? (usage.cost as Record<string, unknown>) : null;
       const nativeCost = toPositiveNumber(costObj?.total);
 
+      const compacted = state.pendingCompacted;
+      state.pendingCompacted = false;
+
       state.generations.push({
         id: String(entry.id || msg.id || `omp-${state.generations.length}`),
         timestampMs: endMs ?? startMs,
         requestedModel: state.currentModel || modelName,
         responseModel: modelName,
         effort: state.currentEffort || extractEffortFromModel(modelName, state.currentModel),
+        compacted,
         inputTokens: input + cacheWrite,
         cacheReadTokens: cacheRead,
         outputTokens: output,

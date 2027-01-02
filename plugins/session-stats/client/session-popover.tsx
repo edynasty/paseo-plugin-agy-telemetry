@@ -9,6 +9,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
 import { resolveSessionLastActivityMs } from "../shared/analytics-math";
 import {
+  DEFAULT_CHART_WINDOW_SIZE,
   TELEMETRY_AGENT_ID_METADATA_KEY,
   type ContextBreakdown,
   type SessionTelemetrySnapshot,
@@ -24,6 +25,8 @@ import {
   formatSpeedTriggerLabel,
   formatSpeedTriggerTitle,
   formatTokens,
+  resolveChartWindow,
+  stepChartWindow,
   type CurrencyCode,
   type TokenUnit,
 } from "../shared/format";
@@ -162,11 +165,13 @@ function SessionStatsBody({
   const tokenUnit: TokenUnit = settings.tokenUnit;
 
   const [selectedPointIdx, setSelectedPointIdx] = useState<number | null>(null);
+  const [pinnedWindowStart, setPinnedWindowStart] = useState<number | null>(null);
   const [showMore, setShowMore] = useState(false);
   const [now, setNow] = useState(Date.now);
 
   useEffect(() => {
     setSelectedPointIdx(null);
+    setPinnedWindowStart(null);
   }, [snap?.agentId]);
 
   useEffect(() => {
@@ -189,19 +194,36 @@ function SessionStatsBody({
   }
 
   const series = snap.recentSeries;
+  const chartWindow = resolveChartWindow(series.length, DEFAULT_CHART_WINDOW_SIZE, pinnedWindowStart);
+  const visibleSeries = series.slice(chartWindow.start, chartWindow.end);
+  const hasHistoryNav = series.length > DEFAULT_CHART_WINDOW_SIZE;
+  const hasCompactionInWindow = visibleSeries.some((p) => p.compacted);
+  const lastCompactSeriesIdx = series.reduce((acc, p, idx) => (p.compacted ? idx : acc), -1);
+  const firstVisibleNum = visibleSeries.length > 0 ? visibleSeries[0].idx + 1 : 0;
+  const lastVisibleNum = visibleSeries.length > 0 ? visibleSeries[visibleSeries.length - 1].idx + 1 : 0;
+  const totalSeriesNum = series.length > 0 ? series[series.length - 1].idx + 1 : 0;
+
+  const panChart = (direction: -1 | 1) => {
+    const next = stepChartWindow(series.length, DEFAULT_CHART_WINDOW_SIZE, pinnedWindowStart, direction, 7);
+    if (next === pinnedWindowStart) return;
+    setPinnedWindowStart(next);
+    setSelectedPointIdx(null);
+  };
+
   const activePoint =
-    selectedPointIdx != null && selectedPointIdx >= 0 && selectedPointIdx < series.length
-      ? series[selectedPointIdx]
-      : series[series.length - 1] ?? null;
+    selectedPointIdx != null && selectedPointIdx >= 0 && selectedPointIdx < visibleSeries.length
+      ? visibleSeries[selectedPointIdx]
+      : visibleSeries[visibleSeries.length - 1] ?? null;
   const activePointReadout = activePoint
     ? formatChartPointReadout(activePoint, { selected: selectedPointIdx != null, tokenUnit })
     : null;
   const darkSurface = isDarkSurface(theme);
   const hoveredSpeedColor = darkSurface ? "#60a5fa" : "#2563eb";
   const hoveredCacheColor = darkSurface ? "#a3e635" : "#3f6212";
+  const hoveredCompactionColor = darkSurface ? "#fbbf24" : "#b45309";
 
   const chartAvgSpeed = (() => {
-    const valid = series.map((p) => p.tps).filter((v): v is number => v != null && v > 0);
+    const valid = visibleSeries.map((p) => p.tps).filter((v): v is number => v != null && v > 0);
     if (!valid.length) return snap.avgTps;
     return Number((valid.reduce((s, v) => s + v, 0) / valid.length).toFixed(1));
   })();
@@ -453,31 +475,140 @@ function SessionStatsBody({
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
             <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>近期吞吐与缓存</Text>
             <Text style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
-              {chartAvgSpeed != null
-                ? `近 ${series.length} 次 均值 ${chartAvgSpeed.toFixed(1)} tok/s`
-                : snap.cacheHitPct != null
-                  ? `近 ${series.length} 次 缓存 ${snap.cacheHitPct.toFixed(1)}%`
-                  : `近 ${series.length} 次`}
+              {hasHistoryNav
+                ? chartAvgSpeed != null
+                  ? `均值 ${chartAvgSpeed.toFixed(1)} tok/s`
+                  : snap.cacheHitPct != null
+                    ? `缓存 ${snap.cacheHitPct.toFixed(1)}%`
+                    : `共 ${totalSeriesNum} 次`
+                : chartAvgSpeed != null
+                  ? `近 ${visibleSeries.length} 次 均值 ${chartAvgSpeed.toFixed(1)} tok/s`
+                  : snap.cacheHitPct != null
+                    ? `近 ${visibleSeries.length} 次 缓存 ${snap.cacheHitPct.toFixed(1)}%`
+                    : `近 ${visibleSeries.length} 次`}
             </Text>
           </View>
 
+          {hasHistoryNav ? (
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="查看更早的数据"
+                  disabled={!chartWindow.canGoBack}
+                  onPress={() => panChart(-1)}
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 1.5,
+                    borderRadius: 4,
+                    backgroundColor: withAlpha(colors.foregroundMuted, chartWindow.canGoBack ? 0.16 : 0.06),
+                    opacity: chartWindow.canGoBack ? 1 : 0.4,
+                  }}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "700", color: colors.foreground }}>‹</Text>
+                </Pressable>
+                <Text style={{ fontSize: 10.5, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
+                  {`第 ${firstVisibleNum}–${lastVisibleNum} / ${totalSeriesNum} 次`}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="查看更新的数据"
+                  disabled={!chartWindow.canGoForward}
+                  onPress={() => panChart(1)}
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 1.5,
+                    borderRadius: 4,
+                    backgroundColor: withAlpha(colors.foregroundMuted, chartWindow.canGoForward ? 0.16 : 0.06),
+                    opacity: chartWindow.canGoForward ? 1 : 0.4,
+                  }}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "700", color: colors.foreground }}>›</Text>
+                </Pressable>
+              </View>
+              {!chartWindow.isAtLatest ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="回到最新数据"
+                  onPress={() => {
+                    setPinnedWindowStart(null);
+                    setSelectedPointIdx(null);
+                  }}
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 1.5,
+                    borderRadius: 4,
+                    backgroundColor: withAlpha(colors.accent, 0.16),
+                  }}
+                >
+                  <Text style={{ fontSize: 10, fontWeight: "600", color: colors.accent }}>回到最新</Text>
+                </Pressable>
+              ) : lastCompactSeriesIdx >= 0 && !hasCompactionInWindow ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="定位到最近压缩位置"
+                  onPress={() => {
+                    const targetStart = Math.max(
+                      0,
+                      Math.min(
+                        series.length - DEFAULT_CHART_WINDOW_SIZE,
+                        lastCompactSeriesIdx - Math.floor(DEFAULT_CHART_WINDOW_SIZE / 2),
+                      ),
+                    );
+                    setPinnedWindowStart(targetStart);
+                    setSelectedPointIdx(lastCompactSeriesIdx - targetStart);
+                  }}
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 1.5,
+                    borderRadius: 4,
+                    backgroundColor: withAlpha("#f59e0b", 0.16),
+                  }}
+                >
+                  <Text style={{ fontSize: 10, fontWeight: "600", color: hoveredCompactionColor }}>
+                    查看压缩
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
+
           <ThroughputCacheChart
             theme={theme}
-            points={series}
+            points={visibleSeries}
             avgTps={chartAvgSpeed}
             selectedIndex={selectedPointIdx}
             onSelectIndex={setSelectedPointIdx}
+            onPan={hasHistoryNav ? panChart : undefined}
             height={78}
           />
 
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingTop: 2 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              columnGap: 10,
+              rowGap: 3,
+              paddingTop: 2,
+            }}
+          >
             <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
               <View style={{ width: 9, height: 2.5, borderRadius: 1.5, backgroundColor: "#3b82f6" }} />
               <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>速度 (tok/s)</Text>
             </View>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-              <View style={{ width: 9, height: 2.5, borderRadius: 1.5, backgroundColor: "#84cc16" }} />
-              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>缓存命中率 (%)</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+              {hasCompactionInWindow ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                  <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: "#f59e0b" }} />
+                  <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>压缩</Text>
+                </View>
+              ) : null}
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                <View style={{ width: 9, height: 2.5, borderRadius: 1.5, backgroundColor: "#84cc16" }} />
+                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>缓存命中率 (%)</Text>
+              </View>
             </View>
           </View>
 
@@ -494,6 +625,11 @@ function SessionStatsBody({
               }}
             >
               <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 8, rowGap: 2, flexShrink: 1 }}>
+                {activePointReadout.indexText ? (
+                  <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted, ...TABULAR_NUMS }}>
+                    {activePointReadout.indexText}
+                  </Text>
+                ) : null}
                 <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted, ...TABULAR_NUMS }}>
                   {activePointReadout.outputText}
                 </Text>
@@ -514,6 +650,20 @@ function SessionStatsBody({
                 ) : null}
               </View>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0, marginLeft: "auto" }}>
+                {activePointReadout.compacted ? (
+                  <View
+                    style={{
+                      paddingHorizontal: 5,
+                      paddingVertical: 1.5,
+                      borderRadius: 4,
+                      backgroundColor: withAlpha("#f59e0b", 0.18),
+                    }}
+                  >
+                    <Text style={{ fontSize: 10, fontWeight: "700", color: hoveredCompactionColor }}>
+                      压缩
+                    </Text>
+                  </View>
+                ) : null}
                 {activePoint.retries > 0 ? (
                   <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, backgroundColor: withAlpha(colors.statusWarning, 0.16) }}>
                     <Text style={{ fontSize: 10, color: colors.statusWarning, ...TABULAR_NUMS }}>重试×{activePoint.retries}</Text>
